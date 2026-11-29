@@ -2806,10 +2806,10 @@ fn demo_router() -> tower_mcp::McpRouter {
     /// at the spec default of true.
     fn local_read_only() -> ToolAnnotations {
         ToolAnnotations {
-            read_only_hint: true,
-            idempotent_hint: true,
-            destructive_hint: false,
-            open_world_hint: false,
+            read_only_hint: Some(true),
+            idempotent_hint: Some(true),
+            destructive_hint: Some(false),
+            open_world_hint: Some(false),
             ..Default::default()
         }
     }
@@ -3209,10 +3209,10 @@ fn demo_router() -> tower_mcp::McpRouter {
             ToolBuilder::new("set_status")
                 .description("Change note://status and notify its subscribers")
                 .annotations(ToolAnnotations {
-                    read_only_hint: false,
-                    idempotent_hint: true,
-                    destructive_hint: false,
-                    open_world_hint: false,
+                    read_only_hint: Some(false),
+                    idempotent_hint: Some(true),
+                    destructive_hint: Some(false),
+                    open_world_hint: Some(false),
                     ..Default::default()
                 })
                 .extractor_handler((), move |ctx: Context, RawArgs(args): RawArgs| {
@@ -3239,10 +3239,10 @@ fn demo_router() -> tower_mcp::McpRouter {
             ToolBuilder::new("toggle_extra")
                 .description("Add or remove a tool, prompt, and resource, to show the surface changing live")
                 .annotations(ToolAnnotations {
-                    read_only_hint: false,
-                    idempotent_hint: false,
-                    destructive_hint: false,
-                    open_world_hint: false,
+                    read_only_hint: Some(false),
+                    idempotent_hint: Some(false),
+                    destructive_hint: Some(false),
+                    open_world_hint: Some(false),
                     ..Default::default()
                 })
                 .extractor_handler((), move |RawArgs(_): RawArgs| {
@@ -9118,16 +9118,16 @@ fn describe(surface: &Surface, name: &str) {
         }
         if let Some(a) = &t.annotations {
             let mut hints = Vec::new();
-            if a.read_only_hint {
+            if a.is_read_only() {
                 hints.push("read-only");
             }
-            if a.idempotent_hint {
+            if a.is_idempotent() {
                 hints.push("idempotent");
             }
-            if a.destructive_hint && !a.read_only_hint {
+            if a.is_destructive() && !a.is_read_only() {
                 hints.push("destructive");
             }
-            if a.open_world_hint {
+            if a.is_open_world() {
                 hints.push("open-world");
             }
             if !hints.is_empty() {
@@ -11496,7 +11496,7 @@ mod tests {
             .as_ref()
             .expect("set_status is annotated");
         assert!(
-            !annotations.read_only_hint,
+            !annotations.is_read_only(),
             "a tool that changes a resource is not read-only"
         );
     }

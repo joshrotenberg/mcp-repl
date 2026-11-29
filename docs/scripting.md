@@ -575,7 +575,7 @@ the full definition. On the demo server:
 
 | Command | stdout bytes |
 | --- | ---: |
-| `tools` | 5345 |
+| `tools` | 5410 |
 | `tools --brief` | 1028 |
 | `find -m 5 convert` | 101 |
 | `describe convert` | 779 |
