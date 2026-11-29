@@ -251,17 +251,17 @@ fn enum_choices(schema: &serde_json::Value) -> Vec<String> {
 pub(crate) fn tool_tags(tool: &ToolDefinition) -> Vec<&'static str> {
     let mut tags = Vec::new();
     if let Some(annotations) = &tool.annotations {
-        if annotations.read_only_hint {
+        if annotations.is_read_only() {
             tags.push("read-only");
         }
         // A destructive read-only tool is a contradiction; trust read-only.
-        if annotations.destructive_hint && !annotations.read_only_hint {
+        if annotations.is_destructive() && !annotations.is_read_only() {
             tags.push("destructive");
         }
-        if annotations.idempotent_hint {
+        if annotations.is_idempotent() {
             tags.push("idempotent");
         }
-        if annotations.open_world_hint {
+        if annotations.is_open_world() {
             tags.push("open-world");
         }
     }
