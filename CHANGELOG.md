@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2026-11-29
+
+### Bug Fixes
+
+- **deps:** Bump tower-mcp to 0.30.0 (#401)
+
+
+
 ## [0.5.1] - 2026-11-29
 
 ### Bug Fixes
