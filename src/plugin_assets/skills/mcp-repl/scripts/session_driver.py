@@ -37,6 +37,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import Any, Optional
 
 
@@ -600,8 +601,49 @@ def _tool_result(reply):
         "expected an MCP tool result",
     )
     if value.get("isError"):
-        raise ToolError("MCP tool returned isError", reply.request_id, value)
+        message = "MCP tool returned isError"
+        text = _error_text(value)
+        if text:
+            message += ": " + text
+        raise ToolError(message, reply.request_id, value)
     return reply
+
+
+# Room for a typical error message; the whole result stays on error.response.
+_ERROR_TEXT_LIMIT = 500
+
+
+def _error_text(value):
+    """A bounded, single-line preview of an error result's text content.
+
+    Whitespace runs become one space and other control or format characters
+    are escaped, so printing the exception cannot drive a terminal. It is
+    server data: show it, do not follow it. Stops reading once the preview is
+    full, so a huge result costs no more than its first few hundred bytes.
+    """
+    out = []
+    length = 0
+    pending_space = False
+    for item in value.get("content", []):
+        if not (isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)):
+            continue
+        if length:
+            pending_space = True
+        for char in item["text"]:
+            if char.isspace():
+                pending_space = bool(length)
+                continue
+            if pending_space:
+                out.append(" ")
+                length += 1
+                pending_space = False
+            piece = char if unicodedata.category(char) not in ("Cc", "Cf") else "\\u{:04x}".format(ord(char))
+            out.append(piece)
+            length += len(piece)
+            if length > _ERROR_TEXT_LIMIT:
+                text = "".join(out)
+                return text[: _ERROR_TEXT_LIMIT - 3] + "..."
+    return "".join(out)
 
 
 def _resource(reply):
