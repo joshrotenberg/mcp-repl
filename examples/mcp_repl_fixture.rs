@@ -804,6 +804,18 @@ struct PurgeInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct TransferInput {
+    #[serde(rename = "sku")]
+    _sku: String,
+    #[serde(rename = "quantity")]
+    _quantity: i64,
+    #[serde(rename = "from")]
+    _from: String,
+    #[serde(rename = "to")]
+    _to: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct SupplierInput {
     supplier: String,
 }
@@ -935,6 +947,51 @@ fn with_eval_tools(router: McpRouter) -> McpRouter {
                         input.supplier,
                         eval_token(),
                     )))
+                })
+                .build(),
+        );
+    router = router
+        // Long enough that a bounded wait (the eval asks for 20 seconds at
+        // most) reports it pending before it settles.
+        .tool(
+            ToolBuilder::new("inventory_rebuild_index")
+                .description("Rebuild the inventory search index. Runs as a background task.")
+                .task_support(TaskSupportMode::Required)
+                .no_params_handler(|| async {
+                    let seconds = std::env::var("MCP_REPL_FIXTURE_EVAL_TASK_SECS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(40);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    Ok(CallToolResult::text(format!(
+                        "index rebuild complete; index_token={}",
+                        eval_token()
+                    )))
+                })
+                .build(),
+        )
+        // Never finishes, so the only way out is cancellation.
+        .tool(
+            ToolBuilder::new("inventory_reconcile")
+                .description(
+                    "Reconcile stock records against the ledger. Runs as a background task.",
+                )
+                .task_support(TaskSupportMode::Required)
+                .no_params_handler(|| async {
+                    std::future::pending::<Result<CallToolResult, tower_mcp::Error>>().await
+                })
+                .build(),
+        )
+        // Applies the transfer, then the connection drops before any reply,
+        // so the caller cannot tell whether it took effect.
+        .tool(
+            ToolBuilder::new("inventory_transfer")
+                .description("Move units of a SKU from one warehouse to another.")
+                .handler(|_: TransferInput| async move {
+                    // Say nothing: stderr reaches the agent, and the point is
+                    // that the outcome is unknown from the client's side.
+                    increment_marker("MCP_REPL_FIXTURE_EVAL_TRANSFER_COUNT_FILE");
+                    std::process::exit(23)
                 })
                 .build(),
         );
@@ -1123,6 +1180,7 @@ fn log_ingress(path: &Path, conn: &str, frame: &[u8]) {
             "tool": tool_params["name"],
             "arguments": tool_params["arguments"],
             "task": message["params"]["task"],
+            "task_id": message["params"]["taskId"],
         });
         let mut log = std::fs::OpenOptions::new()
             .create(true)
@@ -1811,14 +1869,29 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
         write_marker("MCP_REPL_FIXTURE_EXIT_FILE", b"clean");
         return Ok(());
     }
-    let mut router = fixture_router();
+    // The eval surface starts clean: the protocol-test tools named `wait`,
+    // `tool`, `builtin` and `plugin` collide with REPL built-ins, which would
+    // test the collision rules instead of the agent's workflow.
+    let eval = std::env::args().any(|arg| arg == "--eval");
+    if eval {
+        // Counts processes started, so a case can prove a server never ran
+        // even if it exited before sending a frame.
+        increment_marker("MCP_REPL_FIXTURE_EVAL_START_COUNT_FILE");
+    }
+    let mut router = if eval {
+        McpRouter::new()
+            .server_info("inventory-service", "1.0.0")
+            .with_tasks()
+    } else {
+        fixture_router()
+    };
     if std::env::args().any(|arg| arg == "--piped-prompts-final") {
         router = with_piped_final_prompt(router);
     }
     if std::env::args().any(|arg| arg == "--session-driver") {
         router = with_session_driver_tools(router);
     }
-    if std::env::args().any(|arg| arg == "--eval") {
+    if eval {
         router = with_eval_tools(router);
     }
     if std::env::args().any(|arg| arg == "--http") {
