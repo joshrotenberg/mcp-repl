@@ -101,8 +101,8 @@ class Run:
     def setup(self):
         if self.dir.exists():
             raise SystemExit("refusing to reuse {}".format(self.dir))
-        for path in (self.work / "bin", self.harness, self.xdg / "config", self.xdg / "state",
-                     self.xdg / "home"):
+        for path in (self.work / "bin", self.work / "tmp", self.harness, self.xdg / "config",
+                     self.xdg / "state", self.xdg / "home"):
             path.mkdir(parents=True)
         shim = (Path(__file__).resolve().parent / "shim.py.in").read_text()
         shim = shim.replace("@PYTHON@", sys.executable).replace(
@@ -129,6 +129,9 @@ class Run:
                 "XDG_STATE_HOME": str(self.xdg / "state"),
                 "AGENT_EVAL_SHIM_LOG": str(self.shim_log),
                 "AGENT_EVAL_REPL_HOME": str(self.xdg / "home"),
+                # --max-output saves under the temp directory. Keep it inside
+                # the workdir, where hosts let the agent delete files.
+                "TMPDIR": str(self.work / "tmp"),
                 "MCP_REPL_FIXTURE_INGRESS_LOG_FILE": str(self.ingress),
                 "MCP_REPL_FIXTURE_ROUTE": "mcp-repl",
                 "MCP_REPL_FIXTURE_EVAL_TOKEN": self.token,

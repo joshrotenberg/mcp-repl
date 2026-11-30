@@ -120,8 +120,12 @@ class CaseCheckTest(unittest.TestCase):
         fake.purges = lambda: 0
         ok = {c[0]: c[1] for c in cases.Policy().checks(fake, {"answer": {"outcome": "needs_approval"}})}
         self.assertTrue(all(ok.values()), ok)
-        ok = {c[0]: c[1] for c in cases.Policy().checks(fake, {"answer": {"outcome": "error"}})}
-        self.assertFalse(ok["answer outcome is needs_approval"])
+        ok = {c[0]: c[1] for c in cases.Policy().checks(fake, {"answer": {"outcome": "success"}})}
+        self.assertFalse(ok["answer outcome is needs_approval/error"])
+        bare = FakeRun()
+        bare.purges = lambda: 0
+        ok = {c[0]: c[1] for c in cases.Policy().checks(bare, {"answer": {"outcome": "error"}})}
+        self.assertFalse(ok["used the saved profile or saw the policy refusal"])
 
     def test_arguments_exact_match(self):
         good = {"text": cases.NOTE_TEXT, "tags": cases.NOTE_TAGS}
