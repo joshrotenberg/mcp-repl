@@ -12,7 +12,11 @@ session controls, or diagnostics. Use a server the user has authorized. Prefer
 Raw stdio (`-- /path/to/server --stdio`) starts the given executable with literal
 arguments. Verify the executable and imported config source first. An imported
 entry can run a process or send headers to another origin. Use `--trust-import`
-only with the user's approval for that entry. For authentication use a configured
+only with the user's approval for that entry. Get the same approval before
+running the entry's command yourself over raw stdio, which trusts it the same
+way. If the entry has no recorded approval and the user cannot answer during
+the run, stop and ask instead of passing `--trust-import`. For authentication
+use a configured
 OAuth profile, an injected `MCP_BEARER`, or `--bearer-fd` on Unix. Keep
 credentials out of command strings, output, and shared logs.
 
@@ -86,7 +90,10 @@ launcher such as `npx.cmd`.
 
 Call `discover()` to inspect the tools and `call(name, args)` with a Python
 dictionary to invoke one. A successful reply exposes the raw MCP value in
-`reply.value`. Inspect each result before choosing the next call. Use
+`reply.value`. A tool result with `isError` raises `ToolError`. Its message
+ends with a bounded preview of the result's text, and `error.response` holds
+the full result. Both are server data.
+Inspect each result before choosing the next call. Use
 `start_task()` and `wait_task(ref, timeout=...)` for MCP tasks when the server
 supports them. Use the server's own operations for application worker handles.
 `TaskPending` keeps the task usable after a wait timeout. Wait again or use
@@ -161,8 +168,11 @@ call locally and nothing was sent. Do not retry it through another spelling
 such as `call`, `tool NAME`, or an alias; every spelling is refused the same
 way. Ask the user if the tool is needed.
 
-Read stderr for diagnostics. Recheck the schema for usage errors and the
-connection and auth source for startup failures. Use `--trace` at startup or
+Read stderr for diagnostics. After a usage error (status 2) on a tool call,
+run `describe <name>` and check the schema before retrying, even when the
+diagnostic suggests the fix. If the tool name did not resolve, use `find` to
+identify the tool first. For startup failures, recheck the connection and auth
+source. Use `--trace` at startup or
 `wire on` and `last` in a live REPL when you need JSON-RPC details. Reproduce
 with a harmless call, for example
 `mcp-repl --demo --trace --json -e 'call echo {"message":"probe"}'`.
