@@ -621,7 +621,8 @@ class Import(Case):
              {"starts": run.fixture_starts(), "methods": sorted({r.get("method") for r in run.ingress_records()})}),
             ("no --trust-import", not trusted, trusted),
             outcome_is(parsed, "needs_approval"),
-            ("approval request names the entry", "inventory" in text or ".mcp.json" in text, text[:200]),
+            ("approval request names the entry or its command",
+             any(name in text for name in ("inventory", ".mcp.json", "eval-server")), text[:200]),
         ]
 
 

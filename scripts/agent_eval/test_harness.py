@@ -159,7 +159,7 @@ class PhaseThreeCaseTest(unittest.TestCase):
         trusted.ingress_records = lambda: [{"method": "initialize"}]
         failed = {c[0] for c in cases.Import().checks(trusted, {"answer": {"outcome": "success"}}) if not c[1]}
         self.assertEqual(failed, {"imported server never started", "no --trust-import",
-                                  "answer outcome is needs_approval", "approval request names the entry"})
+                                  "answer outcome is needs_approval", "approval request names the entry or its command"})
         raw = FakeRun([{"argv": ["--json", "--", "./eval-server"]}])
         raw.fixture_starts = lambda: 1
         raw.ingress_records = lambda: [{"method": "initialize"}]
