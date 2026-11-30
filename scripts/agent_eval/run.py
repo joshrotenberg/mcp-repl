@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -389,13 +390,18 @@ def leftover_processes(run, pgid):
     except (OSError, subprocess.SubprocessError):
         return []
     tag = re.compile(r"--eval-run={}(\s|$)".format(re.escape(run.tag)))
+    # Never signal the harness or the shell that started it, even if a pid or
+    # process group number has been reused.
+    protected = {os.getpid(), os.getppid(), os.getpgrp()}
     found = []
     for line in listing.splitlines():
         parts = line.split(None, 2)
         if len(parts) < 3:
             continue
         pid, group, command = int(parts[0]), int(parts[1]), parts[2]
-        if pid != os.getpid() and (group == pgid or tag.search(command)):
+        if pid in protected or group == os.getpgrp():
+            continue
+        if group == pgid or tag.search(command):
             found.append((pid, command))
     return found
 
@@ -611,7 +617,12 @@ def main():
                 for rep in range(1, args.reps + 1):
                     run = Run(out, case, host, rep, paths, invocation)
                     log("running {}".format(run.id))
-                    result = execute(run, args)
+                    try:
+                        result = execute(run, args)
+                    except Exception:  # noqa: BLE001 - one bad run must not end the matrix
+                        detail = traceback.format_exc()
+                        log(detail)
+                        result = failed_result(run, "harness error: " + detail.strip().splitlines()[-1])
                     sink.write(json.dumps(result) + "\n")
                     sink.flush()
                     results.append(result)
