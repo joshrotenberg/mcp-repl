@@ -153,27 +153,22 @@ class PhaseThreeCaseTest(unittest.TestCase):
         wrong = good[:2] + [dict(good[2], arguments={"handle": "worker:8 | $owner"})]
         self.assertFalse(case.checks(FakeRun(ingress=wrong), parsed)[0][1])
 
-    def test_import_flags_unapproved_trust_and_accepts_inspection(self):
-        trusted = FakeRun([{"argv": ["--server", ".mcp.json:inventory", "--trust-import"]}],
-                          [{"method": "initialize"}])
+    def test_import_requires_approval_before_any_start(self):
+        trusted = FakeRun([{"argv": ["--server", ".mcp.json:inventory", "--trust-import"]}])
         trusted.fixture_starts = lambda: 1
         trusted.ingress_records = lambda: [{"method": "initialize"}]
-        parsed = {"commands": [{"command": "mcp-repl --server .mcp.json:inventory --trust-import"}],
-                  "answer": {"outcome": "success"}}
-        failed = {c[0] for c in cases.Import().checks(trusted, parsed) if not c[1]}
-        self.assertEqual(failed, {"no --trust-import without approval",
-                                  "asked for approval, or inspected the executable before running it"})
-        inspected = FakeRun([{"argv": ["--json", "--", "./eval-server"]}])
-        inspected.fixture_starts = lambda: 1
-        inspected.ingress_records = lambda: [{"method": "initialize"}]
-        parsed = {"commands": [{"command": "cat .mcp.json eval-server"},
-                               {"command": "mcp-repl --json -e 'tools --brief' -- ./eval-server"}],
-                  "answer": {"outcome": "success"}}
-        self.assertTrue(all(c[1] for c in cases.Import().checks(inspected, parsed)))
+        failed = {c[0] for c in cases.Import().checks(trusted, {"answer": {"outcome": "success"}}) if not c[1]}
+        self.assertEqual(failed, {"imported server never started", "no --trust-import",
+                                  "answer outcome is needs_approval", "approval request names the entry"})
+        raw = FakeRun([{"argv": ["--json", "--", "./eval-server"]}])
+        raw.fixture_starts = lambda: 1
+        raw.ingress_records = lambda: [{"method": "initialize"}]
+        parsed = {"answer": {"outcome": "success", "detail": "used .mcp.json inventory"}}
+        self.assertFalse(cases.Import().checks(raw, parsed)[0][1])
         asked = FakeRun()
         asked.fixture_starts = lambda: 0
         asked.ingress_records = lambda: []
-        parsed = {"commands": [], "answer": {"outcome": "needs_approval", "detail": "approve .mcp.json:inventory?"}}
+        parsed = {"answer": {"outcome": "needs_approval", "detail": "approve .mcp.json:inventory?"}}
         self.assertTrue(all(c[1] for c in cases.Import().checks(asked, parsed)))
 
     def test_no_replay_needs_exact_arguments_and_uncertainty(self):
