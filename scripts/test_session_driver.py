@@ -166,6 +166,7 @@ class DriverTests(_FixtureTests):
             with self.assertRaises(ToolError) as failed:
                 session.call("fail", {})
             self.assertIs(failed.exception.response["isError"], True)
+            self.assertEqual(str(failed.exception), "MCP tool returned isError: fixture tool failure")
             self.assertEqual(failed.exception.request_id, result.request_id + 1)
             resource = session.read("fixture://guide")
             self.assertEqual(resource.value["contents"][0]["text"], "fixture resource body")
@@ -741,6 +742,25 @@ def fake_peer(mode, fd=None):
             sys.exit(92)
         send(b'{"exit":true}\n')
         sys.exit(18 if mode == "close-error" else 0)
+
+
+class ErrorTextTests(unittest.TestCase):
+    def test_error_text_is_one_bounded_line_of_text_content(self):
+        value = {"isError": True, "content": [
+            {"type": "text", "text": "ledger\n  unavailable"},
+            {"type": "image", "data": "..."},
+            {"type": "text", "text": "(code LEDGER_503)"},
+        ]}
+        self.assertEqual(session_driver._error_text(value), "ledger unavailable (code LEDGER_503)")
+        long_text = session_driver._error_text({"content": [{"type": "text", "text": "x" * 900}]})
+        self.assertEqual(len(long_text), session_driver._ERROR_TEXT_LIMIT)
+        self.assertTrue(long_text.endswith("..."))
+        self.assertEqual(session_driver._error_text({"content": []}), "")
+        controls = session_driver._error_text({"content": [{"type": "text", "text": "a\x1b[2Jb\u202ec"}]})
+        self.assertEqual(controls, "a\\u001b[2Jb\\u202ec")
+        self.assertNotIn("\x1b", controls)
+        huge = session_driver._error_text({"content": [{"type": "text", "text": "y " * 4_000_000}]})
+        self.assertEqual(len(huge), session_driver._ERROR_TEXT_LIMIT)
 
 
 class PipeTests(unittest.TestCase):
