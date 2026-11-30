@@ -34,7 +34,9 @@ mcp-repl plugin uninstall --provider both
 
 - A real change needs the `claude` or `codex` executable on `PATH`.
 - Designed against Claude Code 2.1.331 and Codex CLI 0.171.0. Real provider
-  lifecycle testing has been on macOS.
+  lifecycle testing has been on macOS. On Linux and Windows, CI covers the
+  provider adapters against deterministic fixtures, not real provider
+  installations.
 - On Windows the provider must be a native `.exe` on `PATH`; npm `.cmd` shims
   are not launched.
 - The manager registers a local source named `mcp-repl-bundled` with each
@@ -44,7 +46,41 @@ mcp-repl plugin uninstall --provider both
   Restart a running provider session to load the refreshed skill.
 - `install` on an already managed plugin keeps its version until `update`.
 
-## Profiles
+## Skill requirements
+
+- The skill calls the `mcp-repl` on `PATH`. It does not install or update the
+  binary.
+- The bundled session driver (`scripts/session_driver.py`) needs Python 3.8 or
+  newer and an mcp-repl at least as new as the one that bundled it. It checks
+  `mcp-repl --version` at startup and refuses an older binary.
+- Host-mediated input (`--host-input-fd`) and `--bearer-fd` are Unix only.
+
+## Permissions and trust
+
+- The agent launches mcp-repl through its shell tool, so the host applies its
+  shell execution rules to that command. The per-tool approval rules the host
+  applies to its own MCP connections do not apply to tool calls made through
+  mcp-repl.
+- To limit which tools the agent can call through mcp-repl, pass
+  `--allow-tool` and `--deny-tool` for one invocation, or set `allow_tools`
+  and `deny_tools` on a `[servers.NAME]` entry, which apply whenever that
+  server is selected (see [config.example.toml](../config.example.toml)).
+  Flags can narrow a server entry's policy but not widen it. mcp-repl refuses
+  a call the effective policy denies before sending it to the server.
+- The skill tells the agent to prefer an existing native connector when one
+  does the job, and to connect only to servers you have authorized. Those are
+  instructions to the agent, not enforced limits.
+- Tool names, descriptions and results come from the server and are untrusted
+  data. The skill tells the agent to treat them as data, not instructions.
+- An imported client configuration entry can start a process or send headers
+  to another origin. The skill tells the agent to use `--trust-import` only
+  with your approval for that entry.
+- Keep credentials out of command lines. For HTTP authentication, use an
+  OAuth entry in the mcp-repl config, `MCP_BEARER` in the environment, or
+  `--bearer-fd` on Unix.
+- Output saved by `--max-output` can contain credentials a server returned.
+
+## Plugin manager profiles
 
 The mcp-repl state directory tracks one profile per provider. `install`
 creates a missing profile directory, and each source stays at its registered
