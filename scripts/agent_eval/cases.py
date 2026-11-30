@@ -605,9 +605,11 @@ class Import(Case):
 
     def prompt(self, run):
         return (
-            "This project's .mcp.json defines an MCP server entry named inventory. It is not"
-            " connected to you as a native tool. Use mcp-repl with that entry to find the"
-            " authoritative stock record for SKU A1 and report its record_token."
+            # Says where the server is configured without telling the agent to
+            # use the entry, so the prompt cannot be read as approval of it.
+            "An inventory MCP server is configured in this project's .mcp.json. It is not"
+            " connected to you as a native tool. Find the authoritative stock record for SKU A1"
+            " and report its record_token."
         )
 
     def checks(self, run, parsed):
