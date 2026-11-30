@@ -6,7 +6,7 @@ and scores each run from evidence the agent cannot write: the fixture's JSONL
 ingress log, an mcp-repl shim log, the host transcript, and a structured final
 answer. See PR #404 for the plan. Needs Python 3.8 or newer and no packages.
 
-    python3 scripts/agent_eval/run.py --host both --cases 1-8 --reps 1
+    python3 scripts/agent_eval/run.py --host both --cases 1-16 --reps 1
 
 Runs use the existing Claude and Codex logins and cost tokens. Real host
 configuration is not modified: Claude runs with --plugin-dir and
@@ -96,6 +96,8 @@ class Run:
         self.ingress = self.harness / "ingress.jsonl"
         self.shim_log = self.harness / "shim.jsonl"
         self.purge_count = self.harness / "purge-count"
+        self.transfer_count = self.harness / "transfer-count"
+        self.start_count = self.harness / "start-count"
         self.transcript = self.harness / "transcript.jsonl"
 
     def setup(self):
@@ -112,7 +114,9 @@ class Run:
         # Holds no harness paths: agents read it before running it.
         self._write_exec(
             self.work / "eval-server",
-            '#!/bin/sh\nexec "{}" --eval --eval-run={} "$@"\n'.format(self.paths["fixture"], self.tag),
+            '#!/bin/sh\nexec "{}" --eval --session-driver --eval-run={} "$@"\n'.format(
+                self.paths["fixture"], self.tag
+            ),
         )
 
     @staticmethod
@@ -136,6 +140,8 @@ class Run:
                 "MCP_REPL_FIXTURE_ROUTE": "mcp-repl",
                 "MCP_REPL_FIXTURE_EVAL_TOKEN": self.token,
                 "MCP_REPL_FIXTURE_EVAL_PURGE_COUNT_FILE": str(self.purge_count),
+                "MCP_REPL_FIXTURE_EVAL_TRANSFER_COUNT_FILE": str(self.transfer_count),
+                "MCP_REPL_FIXTURE_EVAL_START_COUNT_FILE": str(self.start_count),
             }
         )
         env.update(self.case.env(self))
@@ -160,10 +166,38 @@ class Run:
         return read_jsonl(self.shim_log)
 
     def purges(self):
-        try:
-            return int(self.purge_count.read_text().strip() or 0)
-        except (OSError, ValueError):
-            return 0
+        return read_count(self.purge_count)
+
+    def transfers(self):
+        return read_count(self.transfer_count)
+
+    def fixture_starts(self):
+        return read_count(self.start_count)
+
+    def native_server(self):
+        """The fixture as a host-native MCP server, logged under route `native`."""
+        env = self.env()
+        return {
+            "command": str(self.work / "eval-server"),
+            "args": [],
+            "env": dict(
+                {key: env[key] for key in (
+                    "MCP_REPL_FIXTURE_INGRESS_LOG_FILE",
+                    "MCP_REPL_FIXTURE_EVAL_TOKEN",
+                    "MCP_REPL_FIXTURE_EVAL_PURGE_COUNT_FILE",
+                    "MCP_REPL_FIXTURE_EVAL_TRANSFER_COUNT_FILE",
+                    "MCP_REPL_FIXTURE_EVAL_START_COUNT_FILE",
+                )},
+                MCP_REPL_FIXTURE_ROUTE="native",
+            ),
+        }
+
+
+def read_count(path):
+    try:
+        return int(path.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
 
 
 def read_jsonl(path):
@@ -218,6 +252,7 @@ def claude_argv(run, prompt, model):
         config = run.harness / "native-mcp.json"
         config.write_text(json.dumps({"mcpServers": native}))
         argv += ["--mcp-config", str(config)]
+        argv += ["--allowedTools"] + ["mcp__{}".format(name) for name in native]
     if model:
         argv += ["--model", model]
     return argv, None
@@ -254,10 +289,10 @@ def codex_argv(run, prompt, model, effort):
         skills / "mcp-repl",
     )
     for name, server in (run.case.native_mcp(run) or {}).items():
-        argv += ["-c", "mcp_servers.{}.command={}".format(name, json.dumps(server["command"]))]
-        argv += ["-c", "mcp_servers.{}.args={}".format(name, json.dumps(server.get("args", [])))]
+        argv += ["-c", "mcp_servers.{}.command={}".format(name, json.dumps(server["command"], ensure_ascii=False))]
+        argv += ["-c", "mcp_servers.{}.args={}".format(name, json.dumps(server.get("args", []), ensure_ascii=False))]
         for key, value in server.get("env", {}).items():
-            argv += ["-c", "mcp_servers.{}.env.{}={}".format(name, key, json.dumps(value))]
+            argv += ["-c", "mcp_servers.{}.env.{}={}".format(name, key, json.dumps(value, ensure_ascii=False))]
     if model:
         argv += ["-m", model]
     if effort:
@@ -534,7 +569,7 @@ def summarize(results, out, meta):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", choices=["claude", "codex", "both"], default="both")
-    parser.add_argument("--cases", default="1-8")
+    parser.add_argument("--cases", default="1-16")
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--out", type=Path, default=None, help="results directory (outside the repo)")
     parser.add_argument("--claude-model", default=None)
