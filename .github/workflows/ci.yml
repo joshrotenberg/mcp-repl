@@ -46,6 +46,8 @@ jobs:
         run: cargo test --all-targets --all-features
       - name: Check terminal editing and asynchronous redraw
         run: python3 scripts/check_terminal.py target/debug/mcp-repl
+      - name: Test agent evaluation harness (offline)
+        run: python3 -m unittest discover -s scripts/agent_eval -p 'test_*.py'
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings

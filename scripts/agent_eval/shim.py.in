@@ -1,0 +1,110 @@
+#!@PYTHON@ -I
+# mcp-repl shim for the agent-host evaluation harness. Records each
+# invocation's argv, stdin, stdout, stderr and exit status as one JSON line in
+# the file named by AGENT_EVAL_SHIM_LOG, then exits the way the real binary
+# did. Inherited file descriptors pass through (--bearer-fd, --host-input-fd).
+# AGENT_EVAL_REPL_HOME, when set, becomes the real binary's HOME so mcp-repl
+# history and dotfiles stay out of the user's home directory.
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+REAL = @REAL@
+LIMIT = 1 << 20
+# Bound the wait for a descendant that keeps an output pipe open after the
+# real binary exits.
+DRAIN_SECONDS = 10
+
+
+def pump(src, dst, keep, close_dst):
+    kept = 0
+    forwarding = True
+    try:
+        while True:
+            chunk = src.read1(65536)
+            if not chunk:
+                break
+            if kept < LIMIT:
+                keep.append(chunk[: LIMIT - kept])
+                kept += len(chunk)
+            if forwarding:
+                try:
+                    dst.write(chunk)
+                    dst.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    # Keep draining so the child never blocks on a full pipe.
+                    forwarding = False
+    except (ValueError, OSError):
+        pass
+    finally:
+        if close_dst:
+            try:
+                dst.close()
+            except OSError:
+                pass
+
+
+def main():
+    started = time.time()
+    piped_stdin = not sys.stdin.isatty()
+    env = dict(os.environ)
+    if env.get("AGENT_EVAL_REPL_HOME"):
+        env["HOME"] = env["AGENT_EVAL_REPL_HOME"]
+    proc = subprocess.Popen(
+        [REAL] + sys.argv[1:],
+        stdin=subprocess.PIPE if piped_stdin else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=False,
+        env=env,
+    )
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, _frame: proc.send_signal(signum))
+    stdin_kept, stdout_kept, stderr_kept = [], [], []
+    if piped_stdin:
+        threading.Thread(
+            target=pump, args=(sys.stdin.buffer, proc.stdin, stdin_kept, True), daemon=True
+        ).start()
+    readers = [
+        threading.Thread(
+            target=pump, args=(proc.stdout, sys.stdout.buffer, stdout_kept, False), daemon=True
+        ),
+        threading.Thread(
+            target=pump, args=(proc.stderr, sys.stderr.buffer, stderr_kept, False), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    status = proc.wait()
+    for reader in readers:
+        reader.join(DRAIN_SECONDS)
+    log = os.environ.get("AGENT_EVAL_SHIM_LOG")
+    if log:
+        record = {
+            "started": started,
+            "elapsed": round(time.time() - started, 3),
+            "argv": sys.argv[1:],
+            "cwd": os.getcwd(),
+            "stdin": b"".join(stdin_kept).decode("utf-8", "replace"),
+            "stdout": b"".join(stdout_kept).decode("utf-8", "replace"),
+            "stderr": b"".join(stderr_kept).decode("utf-8", "replace"),
+            "exit": status,
+        }
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    try:
+        sys.stdout.flush()
+    except (BrokenPipeError, ValueError, OSError):
+        pass
+    if status < 0:
+        # Die from the same signal the real binary did.
+        signal.signal(-status, signal.SIG_DFL)
+        os.kill(os.getpid(), -status)
+    os._exit(status)
+
+
+main()
