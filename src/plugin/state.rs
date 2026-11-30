@@ -562,17 +562,23 @@ pub(super) fn verify_cache_root(
 mod tests {
     use super::*;
 
-    /// Render each provider's bundle into `MCP_REPL_EVAL_BUNDLE_DIR` for the
+    /// Render each provider's bundle into `target/agent-eval-bundle` for the
     /// agent-host evaluation harness (`scripts/agent_eval`). Ignored by
     /// default; the harness runs it with `--ignored` so the rendered files
-    /// come from the manager's own rules rather than a copy of them.
+    /// come from the manager's own rules rather than a copy of them. The
+    /// output path is fixed at compile time.
     #[test]
     #[ignore = "writes files; run by scripts/agent_eval"]
     fn render_bundle_for_eval() {
-        let root = PathBuf::from(
-            std::env::var_os("MCP_REPL_EVAL_BUNDLE_DIR")
-                .expect("set MCP_REPL_EVAL_BUNDLE_DIR to an empty directory"),
-        );
+        let root = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/agent-eval-bundle"
+        ));
+        match fs::remove_dir_all(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("clear {}: {error}", root.display()),
+        }
         let version = bundle_version();
         for (name, provider) in [("claude", Provider::Claude), ("codex", Provider::Codex)] {
             for (path, contents) in bundle(provider, &version) {
