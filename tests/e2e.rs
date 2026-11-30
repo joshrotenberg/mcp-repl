@@ -5972,13 +5972,16 @@ async fn exercise_eval_fixture(fixture: &Path, temp: &TempDir) {
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse eval ingress record"))
         .collect();
+    // Messages name counts, not log contents: the log is fixture output.
     assert!(
         records.iter().all(|entry| entry["route"] == "eval-test"),
-        "{log}"
+        "eval ingress: {} records, not all routed eval-test",
+        records.len()
     );
     assert!(
         records.iter().any(|entry| entry["method"] == "initialize"),
-        "{log}"
+        "eval ingress: no initialize among {} records",
+        records.len()
     );
     let calls: Vec<_> = records
         .iter()
@@ -5997,7 +6000,7 @@ async fn exercise_eval_fixture(fixture: &Path, temp: &TempDir) {
                 &serde_json::json!({"text": "a \"b\" $c;\nd é", "tags": {"k": [1, 2]}}),
             ),
         ],
-        "{log}"
+        "eval ingress: tools/call records"
     );
 }
 
