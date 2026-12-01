@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.4] - 2026-12-01
+
+### Refactor
+
+- Adopt tower-mcp delivery state, client recovery and subscription replay (#413)
+
+
+
 ## [0.5.3] - 2026-12-01
 
 ### Bug Fixes
