@@ -2,48 +2,43 @@
 //! session underneath it.
 //!
 //! A remote MCP server that restarts, OOMs, or sits behind an edge returning
-//! 502/503 leaves the client holding a session id the server no longer knows.
-//! Every subsequent request fails, and without recovery the prompt is dead
-//! until the user quits and reconnects by hand.
+//! 502/503 can leave the client holding a session id the server no longer
+//! knows. Requests using that id can keep failing until the client recovers.
 //!
-//! [`Session`] holds the live [`McpClient`] behind a swappable slot plus the
-//! recipe for building a fresh one. When a command fails with a session-loss
-//! error, the REPL rebuilds the connection from scratch (new transport, new
-//! session id, fresh handshake) and retries the command once.
+//! [`Session`] holds the live [`McpClient`] and delegates HTTP recovery to
+//! [`ReconnectingClient`]. A rebuild creates a new transport, runs a fresh
+//! handshake, and prepares the surface and subscriptions before publishing the
+//! replacement. The REPL retries a command once when its delivery state
+//! permits it.
 //!
-//! Rebuilding rather than reusing the transport is deliberate: the existing
-//! HTTP transport still carries the dead `Mcp-Session-Id`, so re-initializing
-//! on it can fail the same way. A new transport starts from no session at all.
+//! A fresh transport is deliberate. The existing HTTP transport can still
+//! carry the dead `Mcp-Session-Id`, so re-initializing on it can fail the same
+//! way. A new transport starts from no session at all.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use tower_mcp::client::McpClient;
+use tower_mcp::Error;
+use tower_mcp::client::{McpClient, ReconnectingClient};
+use tower_mcp::error::Delivery;
 
-/// Why a fresh connection is being built.
-///
-/// An initial handshake recovery must not inherit state from a different
-/// server that an interactive `connect` is replacing. A live-session
-/// reconnect, on the other hand, restores state that belongs to that server
-/// before publishing the replacement client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectorMode {
-    InitialRecovery,
-    Reconnect,
-}
+use crate::Surface;
+use crate::subscribe::SubscriptionClient;
+use crate::untrusted::sanitize;
 
 /// Builds a fully connected and initialized client, together with the exact
 /// handshake metadata that client returned. Every call must construct a new
 /// transport.
+///
+/// The same connector can recover an initial handshake or rebuild a live
+/// session. Only a live-session rebuild restores subscriptions, in the
+/// before-publish hook for that target. An interactive `connect` can try a
+/// different server without carrying state over from the current one.
 pub type Connector = Arc<
-    dyn Fn(
-            ConnectorMode,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<(McpClient, crate::ConnectionInfo), tower_mcp::Error>>
-                    + Send,
-            >,
+    dyn Fn() -> Pin<
+            Box<dyn Future<Output = Result<(McpClient, crate::ConnectionInfo), Error>> + Send>,
         > + Send
         + Sync,
 >;
@@ -52,9 +47,10 @@ pub type Connector = Arc<
 /// re-establish it.
 pub struct Session {
     connection: RwLock<Connection>,
-    connector: RwLock<Option<Connector>>,
-    /// Serializes reconnects so two failing commands do not both rebuild.
-    reconnecting: tokio::sync::Mutex<()>,
+    /// Switches and shutdown wait for recovery. Concurrent recoveries share
+    /// this lock and let ReconnectingClient serialize their rebuilds so two
+    /// failing commands on the same generation share one replacement.
+    switching: tokio::sync::RwLock<()>,
     /// Wakes long-lived work tied to the current client so it can move to the
     /// replacement immediately. Checking the generation between requests
     /// would leave an old final subscription alive until its transport closed.
@@ -63,27 +59,146 @@ pub struct Session {
 
 #[derive(Default)]
 struct Connection {
-    client: Option<Arc<McpClient>>,
-    /// Bumped on every successful reconnect or explicit switch.
-    generation: u64,
+    /// The published client, if a target is connected.
+    client: Option<LiveClient>,
+    /// The target's weak client reference, shared with its notification handlers.
+    subscriptions: SubscriptionClient,
+    /// Generation when this target was installed. Adding the live client's
+    /// generation gives a count that advances on every rebuild or switch.
+    base_generation: u64,
     /// Bumped only on an explicit switch, even if a watcher misses that
     /// generation and wakes after another reconnect.
     target: u64,
+}
+
+/// A direct client or a client whose transport can be rebuilt by a connector.
+enum LiveClient {
+    Direct(Arc<McpClient>),
+    Reconnecting(ReconnectingClient),
+}
+
+impl LiveClient {
+    async fn new(
+        client: McpClient,
+        connector: Option<Connector>,
+        surface: Arc<RwLock<Surface>>,
+        subscriptions: SubscriptionClient,
+    ) -> Self {
+        let client = if let Some(connector) = connector {
+            // Seed the factory with the client whose handshake already succeeded.
+            let initial = Mutex::new(Some(client));
+            let client = ReconnectingClient::builder(move || {
+                let existing = initial.lock().unwrap().take();
+                let connector = connector.clone();
+                async move {
+                    if let Some(client) = existing {
+                        return Ok(client);
+                    }
+                    // A short pause gives a restarting server time to bind
+                    // before the client tries the fresh handshake.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    connector().await.map(|(client, _)| client)
+                }
+            })
+            // Restore in the hook so the REPL can report individual rejections.
+            .restore_subscriptions(false)
+            .before_publish({
+                let subscriptions = subscriptions.clone();
+                move |client| {
+                    let surface = surface.clone();
+                    let subscriptions = subscriptions.clone();
+                    async move {
+                        // Re-establish the old HTTP session's subscriptions before
+                        // publishing the replacement. A transport failure aborts
+                        // the rebuild and leaves the old client in place. A server
+                        // that rejects one URI leaves only that URI out of the new
+                        // client's tracking, so unrelated commands can still recover.
+                        let report = client.restore_subscriptions(&subscriptions.list()).await?;
+                        for rejected in report.rejected {
+                            eprintln!(
+                                "warning: resource subscription {} was not restored after reconnect: {}",
+                                sanitize(&rejected.uri),
+                                sanitize(&rejected.error.to_string())
+                            );
+                        }
+
+                        // Fetch the surface before the client is published so the
+                        // replacement's commands are ready when it becomes visible.
+                        // A cancelled fetch leaves the current client and surface
+                        // in place.
+                        let fresh = crate::fetch_surface(&client).await;
+                        *surface.write().unwrap() = fresh;
+                        subscriptions.set(&client);
+                        Ok(())
+                    }
+                }
+            })
+            .connect()
+            .await
+            .expect("the factory already has the initialized client");
+            Self::Reconnecting(client)
+        } else {
+            Self::Direct(Arc::new(client))
+        };
+        subscriptions.set(&client.handle());
+        client
+    }
+
+    fn handle(&self) -> Arc<McpClient> {
+        match self {
+            Self::Direct(client) => client.clone(),
+            Self::Reconnecting(client) => client.client(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Direct(_) => 0,
+            Self::Reconnecting(client) => client.generation(),
+        }
+    }
+
+    fn into_handle(self) -> Arc<McpClient> {
+        match self {
+            Self::Direct(client) => client,
+            // Drop the reconnecting wrapper's ownership before shutdown.
+            Self::Reconnecting(client) => client.client(),
+        }
+    }
+}
+
+impl Connection {
+    fn generation(&self) -> u64 {
+        self.base_generation + self.client.as_ref().map_or(0, LiveClient::generation)
+    }
+
+    fn take_client(&mut self) -> Option<Arc<McpClient>> {
+        self.base_generation = self.generation();
+        self.subscriptions.clear();
+        self.client.take().map(LiveClient::into_handle)
+    }
 }
 
 impl Session {
     /// A `None` connector means no recovery path, which is the right answer
     /// for stdio children and the in-process demo router: there, a dropped
     /// session means the server itself is gone.
-    pub fn new(client: McpClient, connector: Option<Connector>) -> Self {
+    pub async fn new(
+        client: McpClient,
+        connector: Option<Connector>,
+        surface: Arc<RwLock<Surface>>,
+        subscriptions: SubscriptionClient,
+    ) -> Self {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         Self {
             connection: RwLock::new(Connection {
-                client: Some(Arc::new(client)),
+                client: Some(
+                    LiveClient::new(client, connector, surface, subscriptions.clone()).await,
+                ),
+                subscriptions,
                 ..Connection::default()
             }),
-            connector: RwLock::new(connector),
-            reconnecting: tokio::sync::Mutex::new(()),
+            switching: tokio::sync::RwLock::new(()),
             generation_tx,
         }
     }
@@ -93,23 +208,27 @@ impl Session {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         Self {
             connection: RwLock::new(Connection::default()),
-            connector: RwLock::new(None),
-            reconnecting: tokio::sync::Mutex::new(()),
+            switching: tokio::sync::RwLock::new(()),
             generation_tx,
         }
     }
 
-    /// The client to issue the next request on. Cloned out rather than
-    /// borrowed so a reconnect can swap the slot without waiting on callers.
+    /// The client to issue the next request on. Cloning the handle lets a
+    /// reconnect swap the slot without waiting on callers.
     pub fn client(&self) -> Arc<McpClient> {
         self.try_client().expect("MCP session is not connected")
     }
 
     /// The current client, or `None` while the interactive REPL is
-    /// disconnected. Completion and long-lived listeners use this rather
-    /// than manufacturing requests before the first `connect`.
+    /// disconnected. Completion and long-lived listeners use this to avoid
+    /// issuing requests before the first `connect`.
     pub fn try_client(&self) -> Option<Arc<McpClient>> {
-        self.connection.read().unwrap().client.clone()
+        self.connection
+            .read()
+            .unwrap()
+            .client
+            .as_ref()
+            .map(LiveClient::handle)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -117,25 +236,34 @@ impl Session {
     }
 
     pub fn can_reconnect(&self) -> bool {
-        self.connector.read().unwrap().is_some()
+        matches!(
+            self.connection.read().unwrap().client,
+            Some(LiveClient::Reconnecting(_))
+        )
     }
 
     pub fn generation(&self) -> u64 {
-        self.connection.read().unwrap().generation
+        self.connection.read().unwrap().generation()
     }
 
-    /// Snapshot a client with its generation and target under the same lock.
+    /// Snapshot a client with its generation and target. The connection lock
+    /// keeps the target stable, and the generation check catches a rebuild
+    /// that publishes a replacement during the read.
     pub fn client_snapshot(&self) -> Option<(Arc<McpClient>, u64, u64)> {
         let connection = self.connection.read().unwrap();
-        Some((
-            connection.client.clone()?,
-            connection.generation,
-            connection.target,
-        ))
+        let live = connection.client.as_ref()?;
+        loop {
+            let generation = connection.generation();
+            let client = live.handle();
+            if generation == connection.generation() {
+                return Some((client, generation, connection.target));
+            }
+        }
     }
 
-    /// Observe successful reconnects. Long-lived requests should reopen on
-    /// the client corresponding to each new generation.
+    /// Observe both recoveries and explicit server switches on one channel.
+    /// Long-lived requests should reopen on the client corresponding to each
+    /// new generation.
     pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation_tx.subscribe()
     }
@@ -144,12 +272,13 @@ impl Session {
     ///
     /// The line editor keeps its own handle to the session, so the interactive
     /// path cannot take ownership the way [`Session::shutdown`] does.
-    pub async fn close(&self) -> Result<(), tower_mcp::Error> {
-        let Some(client) = self.connection.write().unwrap().client.take() else {
+    pub async fn close(&self) -> Result<(), Error> {
+        let _switching = self.switching.write().await;
+        let Some(client) = self.connection.write().unwrap().take_client() else {
             return Ok(());
         };
         let client = Arc::try_unwrap(client).map_err(|_| {
-            tower_mcp::Error::Transport(
+            Error::Transport(
                 "background work still holds the MCP client; skipping orderly shutdown".into(),
             )
         })?;
@@ -159,85 +288,107 @@ impl Session {
     /// Close the live client and its transport once the session is no longer
     /// shared by command work. One-shot mode uses this before applying its
     /// process exit status so stdio children see EOF and are reaped cleanly.
-    pub async fn shutdown(self) -> Result<(), tower_mcp::Error> {
-        let Some(client) = self
-            .connection
-            .into_inner()
-            .expect("session client lock poisoned")
-            .client
-        else {
+    pub async fn shutdown(self) -> Result<(), Error> {
+        let Some(client) = self.connection.into_inner().unwrap().take_client() else {
             return Ok(());
         };
         let client = Arc::try_unwrap(client).map_err(|_| {
-            tower_mcp::Error::Transport(
-                "cannot shut down an MCP session while its client is still in use".to_string(),
+            Error::Transport(
+                "cannot shut down an MCP session while its client is still in use".into(),
             )
         })?;
         client.shutdown().await
     }
 
-    /// Rebuild the connection and its surface unless another caller already
-    /// did so since `seen` was read. The caller should re-read the client.
-    pub async fn reconnect(
-        &self,
-        seen: u64,
-        surface: &RwLock<crate::Surface>,
-    ) -> Result<(), tower_mcp::Error> {
-        let Some(connector) = self.connector.read().unwrap().clone() else {
-            return Err(tower_mcp::Error::Transport(
-                "this transport cannot be reconnected".to_string(),
-            ));
+    /// Rebuild the connection and its surface unless the client has already
+    /// been replaced since `seen` was read. The caller should re-read the client.
+    pub async fn reconnect(&self, seen: u64) -> Result<(), Error> {
+        let _switching = self.switching.read().await;
+        let (client, base_generation) = {
+            let connection = self.connection.read().unwrap();
+            if seen != connection.generation() {
+                return Ok(());
+            }
+            let Some(LiveClient::Reconnecting(client)) = &connection.client else {
+                return Err(Error::Transport(
+                    "this transport cannot be reconnected".into(),
+                ));
+            };
+            (client.clone(), connection.base_generation)
         };
-        let _guard = self.reconnecting.lock().await;
-        if self.generation() != seen {
-            tracing::debug!(
-                seen,
-                current = self.generation(),
-                "another command already reconnected; reusing its client"
-            );
-            return Ok(());
-        }
-        tracing::debug!(generation = seen, "reconnecting");
-        // A restarting server is usually a second or two from ready; a short
-        // pause makes the retry land after the bind rather than during it.
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let (fresh, _info) = connector(ConnectorMode::Reconnect).await?;
-        // The surfaced commands and the client move together. A cancelled
-        // fetch leaves the current client and surface in place.
-        let fresh_surface = crate::fetch_surface(&fresh).await;
-        let mut surface = surface.write().unwrap();
-        let mut connection = self.connection.write().unwrap();
-        *surface = fresh_surface;
-        connection.client = Some(Arc::new(fresh));
-        connection.generation += 1;
-        let generation = connection.generation;
-        self.generation_tx.send_replace(generation);
-        tracing::debug!(generation, "reconnected");
+
+        client.reconnect(seen - base_generation).await?;
+        let generation = base_generation + client.generation();
+        self.generation_tx.send_if_modified(|current| {
+            if *current >= generation {
+                return false;
+            }
+            *current = generation;
+            true
+        });
         Ok(())
     }
 
     /// Publish a fully initialized replacement connection. Callers build and
     /// inspect the candidate first, so a failed switch leaves the current
-    /// server usable.
+    /// server usable. Publishing the new target wakes watchers of the old one.
     pub async fn replace(
         &self,
         client: McpClient,
         connector: Option<Connector>,
+        surface: &Arc<RwLock<Surface>>,
+        fresh_surface: Surface,
+        subscriptions: SubscriptionClient,
     ) -> Option<Arc<McpClient>> {
         // Serialize an explicit switch with transparent HTTP recovery. A
-        // reconnect already in flight finishes first; a reconnect waiting on
-        // this lock observes the bumped generation and reuses this client.
-        let _guard = self.reconnecting.lock().await;
-        *self.connector.write().unwrap() = connector;
+        // reconnect already in flight finishes first. A reconnect waiting on
+        // this lock observes the bumped generation and skips its rebuild.
+        let _switching = self.switching.write().await;
+        let client =
+            LiveClient::new(client, connector, surface.clone(), subscriptions.clone()).await;
+        let mut surface = surface.write().unwrap();
         let mut connection = self.connection.write().unwrap();
-        let previous = connection.client.replace(Arc::new(client));
+        *surface = fresh_surface;
+        let previous = connection.take_client();
+        connection.client = Some(client);
+        connection.subscriptions = subscriptions;
         connection.target += 1;
-        connection.generation += 1;
-        let generation = connection.generation;
-        self.generation_tx.send_replace(generation);
-        tracing::debug!(generation, "replaced session connection");
+        connection.base_generation += 1;
+        self.generation_tx.send_replace(connection.base_generation);
         previous
     }
+}
+
+/// Decide whether a live connection should be rebuilt. tower-mcp's
+/// [`Error::is_session_lost`] covers an expired session, a closed transport,
+/// and live HTTP 404 or 410. When tower-mcp's internal recovery is enabled,
+/// it handles legacy session expiry first. An initial stable-handshake 404
+/// can mean the endpoint path is wrong and surfaces directly.
+///
+/// A 502 or 503 from an edge in front of a restarting server also warrants a
+/// rebuild. The old session id will be gone when the server comes back, so
+/// retrying on the same client can trade the edge error for a 404.
+/// [`Error::http_status`] reads the transport's record, so a server error
+/// mentioning an HTTP status is insufficient to trigger a rebuild.
+///
+/// A 502 can carry `Delivery::Unknown`. The rebuild prepares the connection
+/// for later commands while the failed command returns its original error.
+pub fn should_rebuild(error: &Error) -> bool {
+    error.is_session_lost() || matches!(error.http_status(), Some(502 | 503))
+}
+
+/// [`should_rebuild`], widened for a request that is safe to repeat, such as
+/// `tasks/get` while waiting on a task.
+///
+/// A connection that drops after the request went out reports
+/// `Delivery::Unknown` with no HTTP status and is not session loss: on HTTP,
+/// the next request can open a new connection. For a command that could act
+/// twice, mcp-repl leaves it at that. For a read, rebuilding and repeating it
+/// costs nothing and resumes the wait the user asked for, so the dropped read
+/// counts as a reason to rebuild.
+pub fn should_rebuild_for_read(error: &Error) -> bool {
+    should_rebuild(error)
+        || (error.delivery() == Some(Delivery::Unknown) && error.http_status().is_none())
 }
 
 /// True when the server rejected a request because the session is not yet
@@ -245,189 +396,20 @@ impl Session {
 /// is retryable at startup: against a multi-instance server without a shared
 /// session store, the initialize handshake and a follow-up request can land
 /// on different instances, so a brief retry often lands on a consistent one.
-/// Mid-session it means the opposite thing, that the session the handshake
-/// established is gone, which is what [`is_session_lost`] keys on.
-pub fn is_not_initialized(e: &tower_mcp::Error) -> bool {
+/// Mid-session the same rejection can mean that the server forgot the session,
+/// which [`Error::is_session_lost`] covers along with other failures.
+pub fn is_not_initialized(error: &Error) -> bool {
     matches!(
-        e,
-        tower_mcp::Error::JsonRpc(j)
-            if j.code == -32600 && j.message.contains("notifications/initialized")
+        error,
+        Error::JsonRpc(reply)
+            if reply.code == -32600 && reply.message.contains("notifications/initialized")
     )
-}
-
-/// True when an error means the session the handshake established no longer
-/// exists on the server, so a fresh handshake would plausibly succeed.
-///
-/// The cases:
-///
-/// - [`tower_mcp::Error::SessionExpired`], the client's own name for HTTP 404
-///   against a live session id. The library retries this internally when
-///   session recovery is on, so it only reaches here once that has failed.
-/// - not-initialized, which mid-session means the server forgot the session
-///   (restart, OOM, redeploy, or a request scattered to another instance).
-/// - a closed transport, from the client's message loop shutting down.
-/// - HTTP 410 Gone, and 502/503 from an edge in front of a restarting server.
-///   A request issued after the handshake can arrive as a synthesized
-///   JSON-RPC `-32000` error even though its cause is transport-level.
-///
-/// Everything else, including 4xx auth failures and tool errors, is a real
-/// error and must surface unchanged: reconnecting would hide it behind a
-/// second identical failure.
-pub fn is_session_lost(e: &tower_mcp::Error) -> bool {
-    if matches!(e, tower_mcp::Error::SessionExpired)
-        || is_not_initialized(e)
-        || is_reconnectable_http_error(e)
-    {
-        return true;
-    }
-    match e {
-        tower_mcp::Error::Transport(msg) => {
-            msg.contains("Transport closed") || msg.contains("Connection closed")
-        }
-        _ => false,
-    }
-}
-
-/// True for an HTTP status that reached the request waiter as either a direct
-/// transport error or tower-mcp's synthesized JSON-RPC transport frame.
-///
-/// A JSON-RPC 404 can only take this path after a successful handshake. The
-/// initial wrong-endpoint 404 remains a direct, actionable `Transport` error
-/// and is deliberately not reconnectable. Requiring both `-32000` and the
-/// exact generated prefix keeps ordinary protocol/tool errors out even when
-/// their own message happens to mention an HTTP status.
-pub(crate) fn is_reconnectable_http_error(e: &tower_mcp::Error) -> bool {
-    if is_unsent_request_error(e) {
-        return true;
-    }
-    match e {
-        tower_mcp::Error::Transport(message) => status_after(message, "HTTP ")
-            .is_some_and(|status| matches!(status, "410" | "502" | "503")),
-        tower_mcp::Error::JsonRpc(error) if error.code == -32000 => {
-            status_after(&error.message, "server returned HTTP ")
-                .is_some_and(|status| matches!(status, "404" | "410" | "502" | "503"))
-        }
-        _ => false,
-    }
-}
-
-/// Whether an HTTP request failed in the transport's send path.
-///
-/// Kept separate from the broader reconnect classifier so rebuilding an
-/// initial client remains narrower than the session-loss cases used after a
-/// successful handshake.
-pub(crate) fn is_unsent_request_error(e: &tower_mcp::Error) -> bool {
-    match e {
-        tower_mcp::Error::Transport(message) => is_unsent_request(message),
-        tower_mcp::Error::JsonRpc(error) if error.code == -32000 => {
-            is_unsent_request(&error.message)
-        }
-        _ => false,
-    }
-}
-
-/// Whether a transport error means the request never reached the server.
-///
-/// A pooled keep-alive connection can be closed by the peer, or by anything
-/// between, while the client still believes it is usable. The next request
-/// committed to that socket fails before it is sent. Any HTTP MCP server
-/// behind a load balancer with an idle timeout produces this, and it was
-/// previously treated as permanent while a 503 was retried, which is
-/// backwards: a 503 is the server saying no, this is the server saying
-/// nothing.
-///
-/// **This condition rather than transport errors generally.** The message
-/// means the request was not sent, so the server cannot have acted on it and
-/// a retry cannot run a tool twice. A connection that dies while the response
-/// is being read reports differently and is deliberately not matched, because
-/// there the request may already have been carried out.
-///
-/// Matching a message is unfortunate. `tower_mcp::Error::Transport` carries a
-/// `String` and no cause, so there is nothing else to match on here. These are
-/// tower-mcp's redacted categories for a connect failure and a send failure.
-/// Matching the end of the text excludes the same category with an HTTP status
-/// appended, where the server did answer.
-fn is_unsent_request(message: &str) -> bool {
-    message.ends_with("HTTP request failed: connection failed")
-        || message.ends_with("HTTP request failed: request failed")
-}
-
-fn status_after<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
-    message.strip_prefix(prefix)?.split_whitespace().next()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn jsonrpc(code: i32, message: &str) -> tower_mcp::Error {
-        tower_mcp::Error::JsonRpc(tower_mcp::error::JsonRpcError {
-            code,
-            message: message.to_string(),
-            data: None,
-        })
-    }
-
-    /// A connection dropped before the request was sent is retryable.
-    ///
-    /// This is the shape a pooled keep-alive connection produces when the
-    /// peer, or anything between, closes it while the client still believes
-    /// it is usable. Both spellings observed in the wild are covered: the
-    /// bare transport failure, and the one wrapped by the handshake's own
-    /// context.
-    #[test]
-    fn a_connection_that_died_before_sending_is_reconnectable() {
-        for message in [
-            "HTTP request failed: request failed",
-            "HTTP request failed: connection failed",
-            "failed to deliver notifications/initialized: Transport error: HTTP request \
-             failed: request failed",
-        ] {
-            assert!(
-                is_reconnectable_http_error(&tower_mcp::Error::Transport(message.to_string())),
-                "{message}"
-            );
-        }
-        // The same failure also arrives as a JSON-RPC -32000 from the surface
-        // fetch path, and should be treated the same way.
-        assert!(is_reconnectable_http_error(&jsonrpc(
-            -32000,
-            "HTTP request failed: request failed"
-        )));
-    }
-
-    /// The categories that mean the server answered, or may have acted, are
-    /// not unsent requests, including a send-failure category with a status.
-    #[test]
-    fn redacted_failures_with_a_response_or_timeout_are_not_unsent() {
-        for message in [
-            "HTTP request failed: request failed (HTTP 503)",
-            "HTTP request failed: timeout",
-            "HTTP request failed: response body I/O failed",
-            "HTTP request failed: response decoding failed",
-        ] {
-            assert!(!is_unsent_request(message), "{message}");
-        }
-    }
-
-    /// A response that failed while being read is deliberately not retried.
-    ///
-    /// There the request reached the server, which may already have run a
-    /// tool, so retrying risks doing it twice. Only a request that was never
-    /// sent is safe to repeat.
-    #[test]
-    fn a_failure_after_the_request_was_sent_is_not_retried() {
-        for message in [
-            "error reading response body",
-            "connection closed before message completed",
-            "Connection closed",
-        ] {
-            assert!(
-                !is_reconnectable_http_error(&tower_mcp::Error::Transport(message.to_string())),
-                "{message}"
-            );
-        }
-    }
+    use tower_mcp::error::{Delivery, JsonRpcError};
 
     #[test]
     fn disconnected_session_has_no_client_or_reconnect_recipe() {
@@ -439,89 +421,92 @@ mod tests {
     }
 
     #[test]
-    fn session_loss_covers_the_documented_conditions() {
-        assert!(is_session_lost(&tower_mcp::Error::SessionExpired));
-        assert!(is_session_lost(&jsonrpc(
-            -32600,
-            "Client must send notifications/initialized before making requests"
-        )));
-        assert!(is_session_lost(&tower_mcp::Error::Transport(
-            "Transport closed".into()
-        )));
-        assert!(is_session_lost(&tower_mcp::Error::Transport(
-            "Connection closed".into()
-        )));
-        for status in ["HTTP 410 Gone", "HTTP 502 Bad Gateway", "HTTP 503"] {
-            assert!(
-                is_session_lost(&tower_mcp::Error::Transport(format!(
-                    "{status} from server: "
-                ))),
-                "{status} should count as session loss"
-            );
-        }
-        for status in [
-            "404 Not Found",
-            "410 Gone",
-            "502 Bad Gateway",
-            "503 Service Unavailable",
+    fn rebuilds_lost_sessions_and_restarting_edges() {
+        assert!(should_rebuild(&Error::SessionExpired));
+        for (status, delivery) in [
+            (404, Delivery::Rejected),
+            (410, Delivery::Rejected),
+            (502, Delivery::Unknown),
+            (503, Delivery::Rejected),
         ] {
-            assert!(
-                is_session_lost(&jsonrpc(-32000, &format!("server returned HTTP {status}"))),
-                "live HTTP {status} should count as session loss"
+            let error = Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure")
+                    .with_delivery(delivery, Some(status)),
             );
+            assert!(should_rebuild(&error), "HTTP {status}");
         }
     }
 
     #[test]
-    fn session_loss_does_not_swallow_real_errors() {
-        // Auth and not-found are the server answering, not the session dying.
-        assert!(!is_session_lost(&tower_mcp::Error::Transport(
-            "HTTP 401 Unauthorized from server: bad token".into()
-        )));
-        assert!(!is_session_lost(&tower_mcp::Error::Transport(
-            "HTTP 404 from http://x/mcp: MCP endpoint not found".into()
-        )));
-        assert!(!is_session_lost(&jsonrpc(-32602, "Invalid params")));
-        assert!(!is_session_lost(&jsonrpc(
-            -32000,
-            "tool reported HTTP 503 Service Unavailable"
-        )));
-        assert!(!is_session_lost(&jsonrpc(
-            -32603,
-            "server returned HTTP 503 Service Unavailable"
-        )));
-        for status in ["401 Unauthorized", "403 Forbidden"] {
-            assert!(!is_session_lost(&jsonrpc(
-                -32000,
-                &format!("server returned HTTP {status}")
-            )));
+    fn a_read_dropped_in_transit_rebuilds_but_a_command_does_not() {
+        let dropped = Error::JsonRpc(
+            JsonRpcError::internal_error("transport failure")
+                .with_delivery(Delivery::Unknown, None),
+        );
+        assert!(!should_rebuild(&dropped));
+        assert!(should_rebuild_for_read(&dropped));
+
+        // An answered or status-bearing failure keeps the stricter rule.
+        for (status, delivery) in [
+            (Some(500), Delivery::Unknown),
+            (Some(429), Delivery::Rejected),
+            (None, Delivery::NotSent),
+        ] {
+            let error = Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure").with_delivery(delivery, status),
+            );
+            assert!(!should_rebuild_for_read(&error), "{status:?} {delivery:?}");
         }
-        assert!(!is_session_lost(&tower_mcp::Error::tool("boom")));
-    }
-
-    #[test]
-    fn detects_not_initialized_startup_error() {
-        assert!(is_not_initialized(&jsonrpc(
-            -32600,
-            "Client must send notifications/initialized before making requests"
+        assert!(!should_rebuild_for_read(&Error::invalid_params(
+            "bad input"
         )));
     }
 
     #[test]
-    fn does_not_match_unrelated_errors() {
-        // Same code, different message.
-        assert!(!is_not_initialized(&jsonrpc(
+    fn other_transport_failures_and_server_errors_do_not_trigger_rebuilds() {
+        // Auth errors and other failures outside the rebuild policy surface directly.
+        for (status, delivery) in [
+            (None, Delivery::NotSent),
+            (Some(401), Delivery::Rejected),
+            (Some(429), Delivery::Rejected),
+            (Some(500), Delivery::Unknown),
+            (Some(504), Delivery::Unknown),
+        ] {
+            let error = Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure").with_delivery(delivery, status),
+            );
+            assert!(!should_rebuild(&error), "{status:?}");
+        }
+        // A tool can mention a status without the transport reporting one.
+        assert!(!should_rebuild(&Error::JsonRpc(JsonRpcError {
+            code: -32000,
+            message: "the tool's upstream returned HTTP 503".into(),
+            data: Some(serde_json::json!({"httpStatus": 503})),
+        })));
+        assert!(!should_rebuild(&Error::invalid_params("bad input")));
+    }
+
+    #[test]
+    fn startup_retry_only_recognizes_not_initialized_server_rejections() {
+        let error = |code, message: &str| {
+            Error::JsonRpc(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            })
+        };
+        assert!(is_not_initialized(&error(
             -32600,
-            "some other invalid request"
+            "Send notifications/initialized first"
         )));
         // Right message text, different code.
-        assert!(!is_not_initialized(&jsonrpc(
+        assert!(!is_not_initialized(&error(
             -32602,
-            "notifications/initialized"
+            "Send notifications/initialized first"
         )));
-        // A transport error is never the not-initialized case.
-        assert!(!is_not_initialized(&tower_mcp::Error::Transport(
-            "boom".into()
-        )));
+        // Same code, different message.
+        assert!(!is_not_initialized(&error(-32600, "Invalid request")));
+        // Session expiry triggers recovery without this startup rejection.
+        assert!(!is_not_initialized(&Error::SessionExpired));
     }
 }

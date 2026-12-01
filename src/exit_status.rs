@@ -51,8 +51,11 @@ impl ExitStatus {
         if crate::jobs::wait_deadline(error).is_some() {
             return Self::Transport;
         }
-        if crate::session::is_reconnectable_http_error(error) {
-            return Self::Transport;
+        if let Some(status) = error.http_status() {
+            return match status {
+                401 | 403 => Self::Auth,
+                _ => Self::Transport,
+            };
         }
         match error {
             // Refused locally by the tool policy before anything was sent:
@@ -66,7 +69,15 @@ impl ExitStatus {
             Error::Transport(_) | Error::SessionExpired | Error::SseEventTooLarge { .. } => {
                 Self::Transport
             }
-            Error::JsonRpc(error) if error.code == -32007 => Self::Auth,
+            Error::JsonRpc(reply) if reply.code == -32007 => Self::Auth,
+            Error::JsonRpc(_)
+                if matches!(
+                    error.delivery(),
+                    Some(tower_mcp::error::Delivery::NotSent | tower_mcp::error::Delivery::Unknown)
+                ) =>
+            {
+                Self::Transport
+            }
             Error::JsonRpc(_) | Error::Tool(_) | Error::Internal(_) => Self::Server,
             // A peer supplied data that could not be decoded, so this is a
             // wire/protocol failure rather than a local command syntax error.
@@ -138,11 +149,10 @@ mod tests {
             ExitStatus::Auth
         );
         assert_eq!(
-            ExitStatus::from_mcp_error(&Error::JsonRpc(tower_mcp::error::JsonRpcError {
-                code: -32000,
-                message: "server returned HTTP 503 Service Unavailable".into(),
-                data: None,
-            })),
+            ExitStatus::from_mcp_error(&Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure")
+                    .with_delivery(tower_mcp::error::Delivery::Rejected, Some(503))
+            )),
             ExitStatus::Transport
         );
         assert_eq!(

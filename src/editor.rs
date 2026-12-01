@@ -552,9 +552,11 @@ impl ReplCompleter {
             }
             // Only what is actually subscribed can be unsubscribed.
             "unsubscribe" => {
-                for uri in crate::subscribe::list() {
-                    if uri.starts_with(word) {
-                        out.push(word_suggestion(uri, None, span));
+                if let Some(client) = self.session.try_client() {
+                    for uri in client.subscriptions() {
+                        if uri.starts_with(word) {
+                            out.push(word_suggestion(uri, None, span));
+                        }
                     }
                 }
             }

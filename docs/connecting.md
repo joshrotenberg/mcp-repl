@@ -548,11 +548,17 @@ again. If `--http` retargets the entry, the prompt shows that effective origin.
 A remote server that restarts, OOMs, or sits behind an edge returning 502/503
 can interrupt a connection. On an `--http` connection the REPL notices this,
 creates a fresh transport, repeats the selected stable or final handshake,
-re-fetches the surface, and retries the command once. For stable servers this
-also replaces the lost session; final connections are sessionless.
+and re-fetches the surface before publishing the new connection. For stable
+servers this also replaces the lost session. A fresh transport starts without
+the old session ID. Final connections are sessionless. The REPL retries the
+command once if the first request was never sent or the server rejected it.
+When delivery is uncertain, as with an HTTP 502, the REPL prints
+`[reconnected]` and reports the original error with a note that the request
+may have reached the server and was not resent.
 
 The same bounded recovery covers the first handshake request when it fails in
-the HTTP send path: the original client never acquired a usable transport, so
+the HTTP send path and the client reports that the request never went out.
+If the client still cannot complete the handshake on its current transport,
 mcp-repl constructs one fresh client and handshakes again. Import approval,
 OAuth authorization, and bearer-descriptor input are resolved before this
 point and are not repeated. `--no-reconnect` disables this rebuild too.
@@ -563,11 +569,12 @@ point and are not repeated. `--no-reconnect` disables this rebuild too.
 ... results ...
 ```
 
-The retry is bounded to a single attempt, so a server that is really down
-fails fast with its original error rather than hanging the prompt. Active
-resource subscriptions are replayed on the replacement session before the
-command is retried. If the replacement server rejects one URI, the REPL warns
-and removes only that stale entry from `subscriptions`.
+A single retry keeps a persistently unavailable server from hanging the
+prompt. A failed rebuild returns the original error. If the retried command
+fails, the REPL reports that attempt's error. Active resource subscriptions
+are replayed before the replacement session is published. If the replacement
+server rejects one URI, the REPL warns and removes only that stale entry
+from `subscriptions`.
 
 On final-protocol HTTP connections, `wait` can reconnect once per task. If the
 replacement also uses the final protocol, `wait` continues with the same task

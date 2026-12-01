@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nu_ansi_term::Style;
 use serde_json::Value;
-use tower_mcp::client::ClientTransport;
+use tower_mcp::client::{ClientTransport, TransportEvent};
 use tower_mcp::error::Result;
 
 use crate::style::{paint, tag};
@@ -701,6 +701,25 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
             eprintln!("{block}");
         }
         Ok(message)
+    }
+
+    // Preserve the transport's typed delivery state for recovery. Use its
+    // frame representation only for the wire trace.
+    async fn recv_event(&mut self) -> Result<Option<TransportEvent>> {
+        let event = self.inner.recv_event().await?;
+        if !crate::host_input::enabled() {
+            let block = match event.as_ref() {
+                Some(TransportEvent::Message(raw)) => self.wire.received(raw),
+                Some(TransportEvent::RequestFailed(failure)) => {
+                    self.wire.received(&failure.to_frame())
+                }
+                _ => None,
+            };
+            if let Some(block) = block {
+                eprintln!("{block}");
+            }
+        }
+        Ok(event)
     }
 
     fn is_connected(&self) -> bool {
