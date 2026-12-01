@@ -54,6 +54,10 @@ mcp-repl plugin uninstall --provider both
   newer and an mcp-repl at least as new as the one that bundled it. It checks
   `mcp-repl --version` at startup and refuses an older binary.
 - Host-mediated input (`--host-input-fd`) and `--bearer-fd` are Unix only.
+- [jpx](https://github.com/joshrotenberg/jpx) 0.8.2 or newer is optional.
+  When it is on `PATH`, the skill tells the agent to pipe large results into it and query
+  them by handle instead of reading a saved file. Allow `jpx` in the host's
+  shell rules alongside `mcp-repl`.
 
 ## Permissions and trust
 
@@ -78,7 +82,10 @@ mcp-repl plugin uninstall --provider both
 - Keep credentials out of command lines. For HTTP authentication, use an
   OAuth entry in the mcp-repl config, `MCP_BEARER` in the environment, or
   `--bearer-fd` on Unix.
-- Output saved by `--max-output` can contain credentials a server returned.
+- Output saved by `--max-output`, and results cached by `jpx --cache`, can
+  contain credentials a server returned. jpx keeps a cached document until
+  seven days after its last use, with default file permissions, in
+  `JPX_CACHE_DIR`, else `$XDG_CACHE_HOME/jpx`, else `~/.cache/jpx`.
 
 ## Plugin manager profiles
 
