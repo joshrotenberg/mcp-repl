@@ -91,10 +91,23 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install dist
-        # we specify bash to get pipefail; it guards against the `curl` command
-        # failing. otherwise `sh` won't catch that `curl` returned non-0
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh | sh"
+        env:
+          INSTALL_COMMAND: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh | sh"
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if bash -o pipefail -c "$INSTALL_COMMAND"; then
+              exit 0
+            fi
+            echo "::warning::installer attempt $attempt failed"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::installer failed after 5 attempts"
+          exit 1
       - name: Cache dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -169,7 +182,47 @@ jobs:
           cache-provider: ${{ matrix.cache_provider }}
           save-if: false
       - name: Install dist
-        run: ${{ matrix.install_dist.run }}
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          INSTALL_COMMAND: ${{ matrix.install_dist.run }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if bash -o pipefail -c "$INSTALL_COMMAND"; then
+              exit 0
+            fi
+            echo "::warning::installer attempt $attempt failed"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::installer failed after 5 attempts"
+          exit 1
+      - name: Install dist (Windows)
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INSTALL_COMMAND: ${{ matrix.install_dist.run }}
+        run: |
+          # Each attempt runs in a child pwsh: the installers call `exit` on a
+          # failed download, which would otherwise end this step, not the attempt.
+          $script = Join-Path $env:RUNNER_TEMP 'install-tool.ps1'
+          Set-Content -LiteralPath $script -Value @(
+            "`$ErrorActionPreference = 'Stop'",
+            $env:INSTALL_COMMAND,
+            'if ($LASTEXITCODE) { exit $LASTEXITCODE }'
+          )
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            pwsh -NoProfile -NonInteractive -File $script
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Warning "installer attempt $attempt exited with $LASTEXITCODE"
+            if ($attempt -lt 5) { Start-Sleep -Seconds (10 * $attempt) }
+          }
+          throw "installer failed after 5 attempts"
       # Get the dist-manifest
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -178,7 +231,47 @@ jobs:
           path: target/distrib/
           merge-multiple: true
       - name: Install cargo-auditable
-        run: ${{ matrix.install_cargo_auditable.run }}
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          INSTALL_COMMAND: ${{ matrix.install_cargo_auditable.run }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if bash -o pipefail -c "$INSTALL_COMMAND"; then
+              exit 0
+            fi
+            echo "::warning::installer attempt $attempt failed"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::installer failed after 5 attempts"
+          exit 1
+      - name: Install cargo-auditable (Windows)
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INSTALL_COMMAND: ${{ matrix.install_cargo_auditable.run }}
+        run: |
+          # Each attempt runs in a child pwsh: the installers call `exit` on a
+          # failed download, which would otherwise end this step, not the attempt.
+          $script = Join-Path $env:RUNNER_TEMP 'install-tool.ps1'
+          Set-Content -LiteralPath $script -Value @(
+            "`$ErrorActionPreference = 'Stop'",
+            $env:INSTALL_COMMAND,
+            'if ($LASTEXITCODE) { exit $LASTEXITCODE }'
+          )
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            pwsh -NoProfile -NonInteractive -File $script
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Warning "installer attempt $attempt exited with $LASTEXITCODE"
+            if ($attempt -lt 5) { Start-Sleep -Seconds (10 * $attempt) }
+          }
+          throw "installer failed after 5 attempts"
       - name: Install dependencies
         run: |
           ${{ matrix.packages_install }}
@@ -234,10 +327,23 @@ jobs:
           path: ~/.cargo/bin/
       - run: chmod +x ~/.cargo/bin/dist
       - name: Install cargo-cyclonedx
-        # we specify bash to get pipefail; it guards against the `curl` command
-        # failing. otherwise `sh` won't catch that `curl` return non-0
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.5/cargo-cyclonedx-installer.sh | sh"
+        # Retried: downloads from GitHub release assets intermittently fail
+        # with HTTP 618 (#416). Hand-edited; keep when regenerating.
         shell: bash
+        env:
+          INSTALL_COMMAND: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.5/cargo-cyclonedx-installer.sh | sh"
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if bash -o pipefail -c "$INSTALL_COMMAND"; then
+              exit 0
+            fi
+            echo "::warning::installer attempt $attempt failed"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::installer failed after 5 attempts"
+          exit 1
       # Get all the local artifacts for the global tasks to use (for e.g. checksums)
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
