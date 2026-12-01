@@ -5943,11 +5943,73 @@ async fn exercise_tool_policy_http(fixture: &Path, temp: &TempDir) {
     reconnecting.shutdown().await;
 }
 
+async fn exercise_eval_fixture(fixture: &Path, temp: &TempDir) {
+    let ingress_log = temp.path().join("eval-ingress.jsonl");
+    let mut command = repl_command();
+    command
+        .args([
+            "--no-history",
+            "--json",
+            "--exec",
+            "inventory_lookup sku=A1",
+            "--exec",
+            // Escape the dollar sign in JSON so REPL substitution leaves it for the decoder.
+            r#"call record_note {"text":"a \"b\" \u0024c;\nd é","tags":{"k":[1,2]}}"#,
+            "--",
+        ])
+        .arg(fixture)
+        .arg("--eval")
+        .env("MCP_REPL_FIXTURE_INGRESS_LOG_FILE", &ingress_log)
+        .env("MCP_REPL_FIXTURE_ROUTE", "eval-test")
+        .env("MCP_REPL_FIXTURE_EVAL_TOKEN", "tok-123");
+    let output = run(command, "eval fixture", CASE_TIMEOUT).await;
+    assert_success(&output, "eval fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("tok-123"), "{stdout}");
+
+    let log = std::fs::read_to_string(ingress_log).expect("read eval ingress log");
+    let records: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse eval ingress record"))
+        .collect();
+    // Messages name counts, not log contents: the log is fixture output.
+    assert!(
+        records.iter().all(|entry| entry["route"] == "eval-test"),
+        "eval ingress: {} records, not all routed eval-test",
+        records.len()
+    );
+    assert!(
+        records.iter().any(|entry| entry["method"] == "initialize"),
+        "eval ingress: no initialize among {} records",
+        records.len()
+    );
+    let calls: Vec<_> = records
+        .iter()
+        .filter(|entry| entry["method"] == "tools/call")
+        .map(|entry| (&entry["tool"], &entry["arguments"]))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                &serde_json::json!("inventory_lookup"),
+                &serde_json::json!({"sku": "A1"})
+            ),
+            (
+                &serde_json::json!("record_note"),
+                &serde_json::json!({"text": "a \"b\" $c;\nd é", "tags": {"k": [1, 2]}}),
+            ),
+        ],
+        "eval ingress: tools/call records"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn published_cli_covers_transports_and_protocol_lifecycles() {
     tokio::time::timeout(SUITE_TIMEOUT, async {
         let temp = TempDir::new().expect("temporary fixture directory");
         let fixture = build_fixture().await;
+        exercise_eval_fixture(&fixture, &temp).await;
         exercise_piped_foreground_prompts(&fixture).await;
         exercise_json_piped_startup(&fixture, &temp).await;
         exercise_session_driver(&fixture).await;
