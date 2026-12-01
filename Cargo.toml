@@ -105,3 +105,10 @@ libc = "0.2"
 tower-mcp = { version = "0.30.0", features = ["http", "protocol-2026-07-28"] }
 axum = { version = "0.8", features = ["json"] }
 schemars = "1.2"
+
+# Temporary: tower-mcp main carries typed delivery state, ReconnectingClient
+# and subscription tracking (tower-mcp#1732, #1733, #1734). Replace with the
+# released version before merging.
+[patch.crates-io]
+tower-mcp = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "bc907c9" }
+tower-mcp-types = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "bc907c9" }
