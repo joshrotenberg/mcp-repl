@@ -371,7 +371,7 @@ mod tests {
     async fn reconnect_reopens_the_surface_stream_on_the_fresh_client() {
         let listens = Arc::new(AtomicUsize::new(0));
         let connector_listens = listens.clone();
-        let connector: Connector = Arc::new(move |_mode| {
+        let connector: Connector = Arc::new(move || {
             let listens = connector_listens.clone();
             Box::pin(async move {
                 let client = final_client(listens, NotificationHandler::new()).await;
@@ -381,17 +381,21 @@ mod tests {
                 Ok((client, info))
             })
         });
-        let session = Arc::new(Session::new(
-            final_client(listens.clone(), NotificationHandler::new()).await,
-            Some(connector),
-        ));
+        let session = Arc::new(
+            Session::new(
+                final_client(listens.clone(), NotificationHandler::new()).await,
+                Some(connector),
+                Arc::new(std::sync::RwLock::new(crate::Surface::default())),
+                Default::default(),
+            )
+            .await,
+        );
         let output = AsyncOutput::new(Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         let subscription = SurfaceSubscription::start(session.clone(), output);
 
         wait_for_listens(&listens, 1).await;
         assert_eq!(listens.load(Ordering::SeqCst), 1);
-        let surface = std::sync::RwLock::new(crate::Surface::default());
-        session.reconnect(0, &surface).await.unwrap();
+        session.reconnect(0).await.unwrap();
         wait_for_listens(&listens, 2).await;
         assert_eq!(listens.load(Ordering::SeqCst), 2);
         assert_eq!(session.generation(), 1);

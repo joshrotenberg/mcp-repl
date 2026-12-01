@@ -607,9 +607,10 @@ unsubscribed note://status
 
 - `subscribe <uri>` and `unsubscribe <uri>` complete from the surface and
   from what is actually subscribed, respectively.
-- The local set is only updated once the server agrees, so `subscriptions`
-  lists what the server is sending updates for, not what was asked for.
-  Re-subscribing to something already held says so rather than double-counting.
+- `subscriptions` lists the active client's acknowledged subscriptions.
+  Re-subscribing to a URI already held reports that the subscription was
+  already in effect and keeps a single entry. An unsubscribe removes the URI
+  from tracking when requested, even if the server returns an error.
 - A server that does not advertise `resources.subscribe` gets a warning before
   the request goes out, so the rejection is explained rather than bare.
 - An update for something this session did not subscribe to is still printed,

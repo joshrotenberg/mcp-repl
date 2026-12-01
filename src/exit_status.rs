@@ -51,8 +51,20 @@ impl ExitStatus {
         if crate::jobs::wait_deadline(error).is_some() {
             return Self::Transport;
         }
-        if crate::session::is_reconnectable_http_error(error) {
-            return Self::Transport;
+        // A status the transport recorded. Credentials are an auth problem; a
+        // lost session or a restarting edge is the connection; any other
+        // answered status is the server rejecting the request, as it was when
+        // these arrived as plain JSON-RPC errors. A failure whose outcome is
+        // unknown (a 500 or 504) falls through to the delivery check below.
+        if let Some(status) = error.http_status() {
+            match status {
+                401 | 403 => return Self::Auth,
+                404 | 410 | 502 | 503 => return Self::Transport,
+                _ if error.delivery() == Some(tower_mcp::error::Delivery::Rejected) => {
+                    return Self::Server;
+                }
+                _ => {}
+            }
         }
         match error {
             // Refused locally by the tool policy before anything was sent:
@@ -62,11 +74,26 @@ impl ExitStatus {
             // A reset invalidated a pending policy decision; nothing was
             // sent, and the connection is what changed.
             Error::ToolCallContextChanged => Self::Transport,
+            // The handshake's initialized notification failed; its cause
+            // decides the class, as it would have on any other request.
+            Error::InitializedNotification(cause) => Self::from_mcp_error(cause),
             Error::Transport(message) if looks_like_auth_failure(message) => Self::Auth,
             Error::Transport(_) | Error::SessionExpired | Error::SseEventTooLarge { .. } => {
                 Self::Transport
             }
-            Error::JsonRpc(error) if error.code == -32007 => Self::Auth,
+            Error::JsonRpc(reply) if reply.code == -32007 => Self::Auth,
+            // A transport failure the client recorded: the request never left
+            // or its outcome is unknown. tower-mcp also marks its own protocol
+            // refusals `NotSent` (an unsupported method, a malformed request),
+            // and those stay server-class errors as before.
+            Error::JsonRpc(reply)
+                if matches!(
+                    error.delivery(),
+                    Some(tower_mcp::error::Delivery::NotSent | tower_mcp::error::Delivery::Unknown)
+                ) && !matches!(reply.code, -32602..=-32600) =>
+            {
+                Self::Transport
+            }
             Error::JsonRpc(_) | Error::Tool(_) | Error::Internal(_) => Self::Server,
             // A peer supplied data that could not be decoded, so this is a
             // wire/protocol failure rather than a local command syntax error.
@@ -138,11 +165,10 @@ mod tests {
             ExitStatus::Auth
         );
         assert_eq!(
-            ExitStatus::from_mcp_error(&Error::JsonRpc(tower_mcp::error::JsonRpcError {
-                code: -32000,
-                message: "server returned HTTP 503 Service Unavailable".into(),
-                data: None,
-            })),
+            ExitStatus::from_mcp_error(&Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure")
+                    .with_delivery(tower_mcp::error::Delivery::Rejected, Some(503))
+            )),
             ExitStatus::Transport
         );
         assert_eq!(
@@ -156,6 +182,76 @@ mod tests {
         assert_eq!(
             ExitStatus::from_mcp_error(&Error::invalid_params("bad input")),
             ExitStatus::Server
+        );
+    }
+
+    /// A status the transport recorded decides the class before the error's
+    /// variant does, and an answered status that is neither credentials nor a
+    /// lost connection stays a server rejection.
+    #[test]
+    fn classifies_recorded_http_statuses() {
+        use tower_mcp::error::Delivery;
+        let status = |delivery, status| {
+            Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure")
+                    .with_delivery(delivery, Some(status)),
+            )
+        };
+        assert_eq!(
+            ExitStatus::from_mcp_error(&status(Delivery::Rejected, 401)),
+            ExitStatus::Auth
+        );
+        for code in [404, 410, 503] {
+            assert_eq!(
+                ExitStatus::from_mcp_error(&status(Delivery::Rejected, code)),
+                ExitStatus::Transport,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            ExitStatus::from_mcp_error(&status(Delivery::Unknown, 502)),
+            ExitStatus::Transport
+        );
+        for code in [400, 413, 429] {
+            assert_eq!(
+                ExitStatus::from_mcp_error(&status(Delivery::Rejected, code)),
+                ExitStatus::Server,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            ExitStatus::from_mcp_error(&status(Delivery::Unknown, 500)),
+            ExitStatus::Transport
+        );
+        // A protocol refusal tower-mcp makes itself is marked NotSent but is
+        // still a server-class answer, not a connection failure.
+        assert_eq!(
+            ExitStatus::from_mcp_error(&Error::JsonRpc(
+                JsonRpcError::method_not_found("resources/directory/read")
+                    .with_delivery(Delivery::NotSent, None)
+            )),
+            ExitStatus::Server
+        );
+        assert_eq!(
+            ExitStatus::from_mcp_error(&Error::JsonRpc(
+                JsonRpcError::internal_error("connect refused")
+                    .with_delivery(Delivery::NotSent, None)
+            )),
+            ExitStatus::Transport
+        );
+        // A failed initialized notification is classified by its cause.
+        let initialized = |cause| Error::InitializedNotification(Box::new(cause));
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(status(Delivery::Rejected, 401))),
+            ExitStatus::Auth
+        );
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(Error::Transport("HTTP 403 Forbidden".into()))),
+            ExitStatus::Auth
+        );
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(Error::Transport("connection closed".into()))),
+            ExitStatus::Transport
         );
     }
 

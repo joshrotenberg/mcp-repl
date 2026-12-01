@@ -849,11 +849,14 @@ async fn a_rejected_state_only_continuation_after_an_answer_is_withheld() {
 /// transport status it had before its text was withheld.
 #[test]
 fn redaction_keeps_the_status_the_original_error_had() {
-    let original = tower_mcp::Error::JsonRpc(JsonRpcError {
-        code: -32000,
-        message: format!("server returned HTTP 503 Service Unavailable {SECRET}"),
-        data: Some(json!(SECRET)),
-    });
+    let original = tower_mcp::Error::JsonRpc(
+        JsonRpcError {
+            code: -32000,
+            message: format!("service unavailable {SECRET}"),
+            data: Some(json!(SECRET)),
+        }
+        .with_delivery(tower_mcp::error::Delivery::Rejected, Some(503)),
+    );
     assert_eq!(ExitStatus::from_mcp_error(&original), ExitStatus::Transport);
     let error = peer_error(original, "tasks/update");
     assert_eq!(ExitStatus::from_mcp_error(&error), ExitStatus::Transport);

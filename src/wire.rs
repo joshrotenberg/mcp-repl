@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nu_ansi_term::Style;
 use serde_json::Value;
-use tower_mcp::client::ClientTransport;
+use tower_mcp::client::{ClientTransport, TransportEvent};
 use tower_mcp::error::Result;
 
 use crate::style::{paint, tag};
@@ -664,8 +664,12 @@ fn next_auth_scheme(lowered: &[u8], start: usize) -> Option<(usize, &'static str
 
 /// Wraps any client transport and reports each frame to a [`Wire`].
 ///
-/// Every method delegates, including `supports_session_recovery`: the wrapper
-/// must be invisible to the client's own session handling.
+/// Every method delegates except `cancel_request`, including
+/// `supports_session_recovery`: the wrapper must be invisible to the client's
+/// own session handling. `cancel_request` keeps the trait default, which sends
+/// `notifications/cancelled` through [`send`](ClientTransport::send) so the
+/// trace shows it; the inner transport's own cancellation (HTTP's stream
+/// close) does not run while tracing is on.
 pub struct TracingTransport<T> {
     inner: T,
     wire: &'static Wire,
@@ -703,6 +707,25 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
         Ok(message)
     }
 
+    // Preserve the transport's typed delivery state for recovery. Use its
+    // frame representation only for the wire trace.
+    async fn recv_event(&mut self) -> Result<Option<TransportEvent>> {
+        let event = self.inner.recv_event().await?;
+        if !crate::host_input::enabled() {
+            let block = match event.as_ref() {
+                Some(TransportEvent::Message(raw)) => self.wire.received(raw),
+                Some(TransportEvent::RequestFailed(failure)) => {
+                    self.wire.received(&failure.to_frame())
+                }
+                _ => None,
+            };
+            if let Some(block) = block {
+                eprintln!("{block}");
+            }
+        }
+        Ok(event)
+    }
+
     fn is_connected(&self) -> bool {
         self.inner.is_connected()
     }
@@ -713,6 +736,10 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
 
     async fn reset_session(&mut self) {
         self.inner.reset_session().await;
+    }
+
+    async fn end_session(&mut self) {
+        self.inner.end_session().await;
     }
 
     fn supports_session_recovery(&self) -> bool {
