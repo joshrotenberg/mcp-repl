@@ -2494,6 +2494,54 @@ where
     F: Fn(Arc<McpClient>) -> Fut,
     Fut: Future<Output = Result<T, tower_mcp::Error>>,
 {
+    with_reconnect_as(session, Repeat::Unsafe, op).await
+}
+
+/// [`with_reconnect`] for a request that is safe to repeat, such as
+/// `resources/read` or `prompts/get`: a connection dropped in transit also
+/// rebuilds, and the request is resent even when it may have arrived.
+async fn with_reconnect_read<T, F, Fut>(session: &Session, op: F) -> Result<T, tower_mcp::Error>
+where
+    F: Fn(Arc<McpClient>) -> Fut,
+    Fut: Future<Output = Result<T, tower_mcp::Error>>,
+{
+    with_reconnect_as(session, Repeat::Safe, op).await
+}
+
+/// Whether a command may run twice without harm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// A read: repeating it cannot change anything on the server.
+    Safe,
+    /// Anything else, a tool call above all: resend only when the server
+    /// cannot have acted on the first attempt.
+    Unsafe,
+}
+
+/// Whether a failed request may be resent on the rebuilt connection.
+///
+/// `NotSent` never reached the server, and `Rejected` here is the server or
+/// an edge refusing it (session loss, 503). `SessionExpired` carries no
+/// delivery record but is the server refusing a session it no longer knows,
+/// which tower-mcp's own recovery also treats as safe to resend. Anything
+/// else may have run, so only a [`Repeat::Safe`] request is resent.
+fn resend_after_rebuild(error: &tower_mcp::Error, repeat: Repeat) -> bool {
+    match error.delivery() {
+        Some(Delivery::NotSent | Delivery::Rejected) => true,
+        None if matches!(error, tower_mcp::Error::SessionExpired) => true,
+        _ => repeat == Repeat::Safe,
+    }
+}
+
+async fn with_reconnect_as<T, F, Fut>(
+    session: &Session,
+    repeat: Repeat,
+    op: F,
+) -> Result<T, tower_mcp::Error>
+where
+    F: Fn(Arc<McpClient>) -> Fut,
+    Fut: Future<Output = Result<T, tower_mcp::Error>>,
+{
     let (client, seen, target) = session.client_snapshot().expect("connected above");
     // Each attempt gets its own deadline: the retry only happens after a
     // reconnect, so it is a fresh request rather than a continuation.
@@ -2507,7 +2555,11 @@ where
         Ok(value) => return Ok(value),
         Err(e) => e,
     };
-    if !session.can_reconnect() || !should_rebuild(&err) {
+    let rebuild = match repeat {
+        Repeat::Safe => should_rebuild_for_read(&err),
+        Repeat::Unsafe => should_rebuild(&err),
+    };
+    if !session.can_reconnect() || !rebuild {
         return Err(err);
     }
     if reconnect_for_command(session, seen).await.is_err() {
@@ -2515,7 +2567,7 @@ where
     }
     // Unknown or missing delivery information means the server may already
     // have run the command. The rebuilt connection is ready for later commands.
-    if !matches!(err.delivery(), Some(Delivery::NotSent | Delivery::Rejected)) {
+    if !resend_after_rebuild(&err, repeat) {
         eprintln!("the request may have reached the server and was not resent");
         return Err(err);
     }
@@ -7503,7 +7555,7 @@ async fn handle_line(
                 return false;
             }
             let started = std::time::Instant::now();
-            match with_reconnect(session, |c| async move {
+            match with_reconnect_read(session, |c| async move {
                 piped_prompts.foreground(c.read_resource(uri)).await
             })
             .await
@@ -7607,7 +7659,7 @@ async fn handle_line(
                 return false;
             }
             let started = std::time::Instant::now();
-            match with_reconnect(session, |c| {
+            match with_reconnect_read(session, |c| {
                 let prompt_args = prompt_args.clone();
                 async move {
                     piped_prompts
@@ -13057,6 +13109,32 @@ world",
             ),
             connects,
         )
+    }
+
+    #[test]
+    fn resend_after_rebuild_only_when_the_first_attempt_cannot_have_run() {
+        use tower_mcp::error::JsonRpcError;
+        let with = |delivery| {
+            tower_mcp::Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure").with_delivery(delivery, None),
+            )
+        };
+        for repeat in [Repeat::Safe, Repeat::Unsafe] {
+            assert!(resend_after_rebuild(&with(Delivery::NotSent), repeat));
+            assert!(resend_after_rebuild(&with(Delivery::Rejected), repeat));
+            assert!(resend_after_rebuild(
+                &tower_mcp::Error::SessionExpired,
+                repeat
+            ));
+        }
+        assert!(!resend_after_rebuild(
+            &with(Delivery::Unknown),
+            Repeat::Unsafe
+        ));
+        assert!(resend_after_rebuild(&with(Delivery::Unknown), Repeat::Safe));
+        let untyped = tower_mcp::Error::Transport("something else".into());
+        assert!(!resend_after_rebuild(&untyped, Repeat::Unsafe));
+        assert!(resend_after_rebuild(&untyped, Repeat::Safe));
     }
 
     #[tokio::test]

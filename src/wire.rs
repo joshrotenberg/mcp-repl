@@ -664,8 +664,12 @@ fn next_auth_scheme(lowered: &[u8], start: usize) -> Option<(usize, &'static str
 
 /// Wraps any client transport and reports each frame to a [`Wire`].
 ///
-/// Every method delegates, including `supports_session_recovery`: the wrapper
-/// must be invisible to the client's own session handling.
+/// Every method delegates except `cancel_request`, including
+/// `supports_session_recovery`: the wrapper must be invisible to the client's
+/// own session handling. `cancel_request` keeps the trait default, which sends
+/// `notifications/cancelled` through [`send`](ClientTransport::send) so the
+/// trace shows it; the inner transport's own cancellation (HTTP's stream
+/// close) does not run while tracing is on.
 pub struct TracingTransport<T> {
     inner: T,
     wire: &'static Wire,
@@ -732,6 +736,10 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
 
     async fn reset_session(&mut self) {
         self.inner.reset_session().await;
+    }
+
+    async fn end_session(&mut self) {
+        self.inner.end_session().await;
     }
 
     fn supports_session_recovery(&self) -> bool {
