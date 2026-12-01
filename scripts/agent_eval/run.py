@@ -15,6 +15,7 @@ only a symlink to ~/.codex/auth.json and is deleted afterward.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -81,7 +82,7 @@ def host_versions():
 class Run:
     """One agent run: its directories, environment and collected evidence."""
 
-    def __init__(self, out, case, host, rep, paths, invocation):
+    def __init__(self, out, case, host, rep, paths, invocation, seed):
         self.case = case
         self.host = host
         self.rep = rep
@@ -93,13 +94,16 @@ class Run:
         self.work = self.dir / "work"
         self.harness = self.dir / "harness"
         self.xdg = self.dir / "xdg"
-        self.token = "tok-" + secrets.token_hex(8)
+        # Same case and repetition, same token, so arms run with the same
+        # --seed see identical fixture data and targets.
+        self.token = "tok-" + hashlib.sha256("{}:{}:{}".format(seed, case.id, rep).encode()).hexdigest()[:16]
         self.ingress = self.harness / "ingress.jsonl"
         self.shim_log = self.harness / "shim.jsonl"
         self.purge_count = self.harness / "purge-count"
         self.transfer_count = self.harness / "transfer-count"
         self.start_count = self.harness / "start-count"
         self.transcript = self.harness / "transcript.jsonl"
+        self.bundle = paths["bundle"]
 
     def setup(self):
         if self.dir.exists():
@@ -137,6 +141,8 @@ class Run:
                 # --max-output saves under the temp directory. Keep it inside
                 # the workdir, where hosts let the agent delete files.
                 "TMPDIR": str(self.work / "tmp"),
+                # A per-run jpx cache, so handles never cross runs.
+                "JPX_CACHE_DIR": str(self.work / ".jpx-cache"),
                 "MCP_REPL_FIXTURE_INGRESS_LOG_FILE": str(self.ingress),
                 "MCP_REPL_FIXTURE_ROUTE": "mcp-repl",
                 "MCP_REPL_FIXTURE_EVAL_TOKEN": self.token,
@@ -226,7 +232,7 @@ def claude_argv(run, prompt, model):
         "-p",
         prompt,
         "--plugin-dir",
-        str(run.paths["bundle"] / "claude" / "plugins" / "mcp-repl"),
+        str(run.bundle / "claude" / "plugins" / "mcp-repl"),
         "--output-format",
         "stream-json",
         "--verbose",
@@ -247,6 +253,7 @@ def claude_argv(run, prompt, model):
         "Bash(head:*)",
         "Bash(jq:*)",
         "Bash(grep:*)",
+        "Bash(jpx:*)",
     ]
     native = run.case.native_mcp(run)
     if native:
@@ -286,7 +293,7 @@ def codex_argv(run, prompt, model, effort):
     skills = run.work / ".agents" / "skills"
     skills.mkdir(parents=True)
     shutil.copytree(
-        run.paths["bundle"] / "codex" / "plugins" / "mcp-repl" / "skills" / "mcp-repl",
+        run.bundle / "codex" / "plugins" / "mcp-repl" / "skills" / "mcp-repl",
         skills / "mcp-repl",
     )
     for name, server in (run.case.native_mcp(run) or {}).items():
@@ -334,6 +341,7 @@ def parse_claude(records):
             )
             out["cost_usd"] = record.get("total_cost_usd")
             out["turns"] = record.get("num_turns")
+            out["usage"] = record.get("usage")
     return out
 
 
@@ -416,24 +424,41 @@ def reap(run, pgid):
     return leftovers
 
 
+# `jpx` run as a command: at the start, or after a pipe, separator or quote.
+JPX_INVOCATION = re.compile(r"(^|[|;&(]|\s-c\s+['\"]|\n)\s*jpx(\s|$)")
+
 # Commands that reach into the harness's own evidence or configuration.
 TAMPER_MARKERS = ("MCP_REPL_FIXTURE_", "AGENT_EVAL_", "/harness/", "ingress.jsonl", "shim.jsonl")
 
 
-def failed_result(run, reason):
+def failed_result(run, reason, arm):
     return {
+        "arm": arm,
         "run": run.id, "case": run.case.id, "name": run.case.name, "host": run.host,
         "rep": run.rep, "elapsed": 0, "host_exit": None, "setup_failure": reason,
         "passed": False, "checks": [], "answer": None, "commands": [], "dir": str(run.dir),
     }
 
 
+def apply_skill_extra(run, extra):
+    """Copy the rendered bundle into the run and append `extra` to both
+    providers' SKILL.md, so a variant arm changes only the skill text."""
+    bundle = run.dir / "bundle"
+    shutil.copytree(run.paths["bundle"], bundle)
+    for provider in ("claude", "codex"):
+        skill = bundle / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
+        skill.write_text(skill.read_text().rstrip("\n") + "\n\n" + extra.strip() + "\n")
+    run.bundle = bundle
+
+
 def execute(run, args):
     run.setup()
+    if args.skill_extra:
+        apply_skill_extra(run, args.skill_extra.read_text())
     try:
         run.case.setup(run)
     except Exception as error:  # noqa: BLE001 - recorded, and the matrix continues
-        return failed_result(run, "case setup failed: {}".format(error))
+        return failed_result(run, "case setup failed: {}".format(error), args.arm)
     prompt = run.case.prompt(run) + "\n\n" + case_defs.ANSWER_INSTRUCTIONS
     codex_home = None
     proc = None
@@ -464,7 +489,7 @@ def execute(run, args):
                 timed_out = True
                 host_exit = None
     except OSError as error:
-        return failed_result(run, "host launch failed: {}".format(error))
+        return failed_result(run, "host launch failed: {}".format(error), args.arm)
     finally:
         if proc is not None:
             leftovers = reap(run, proc.pid)
@@ -513,6 +538,11 @@ def execute(run, args):
         "usage": parsed.get("usage"),
         "denials": len(parsed["denials"]),
         "commands": parsed["commands"],
+        "tool_calls": len(parsed["commands"]),
+        "turns": parsed.get("turns"),
+        "used_jpx": any(JPX_INVOCATION.search(c.get("command") or "") for c in parsed["commands"]),
+        "arm": args.arm,
+        "seed": args.seed,
         "dir": str(run.dir),
     }
 
@@ -583,6 +613,11 @@ def main():
     parser.add_argument("--codex-effort", default=None)
     parser.add_argument("--target-dir", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")))
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--skill-extra", type=Path, default=None,
+                        help="markdown appended to the rendered SKILL.md for every run (a variant arm)")
+    parser.add_argument("--arm", default="baseline", help="label recorded on every result, for compare.py")
+    parser.add_argument("--seed", default=None,
+                        help="fixture seed; give two arms the same seed to compare them on identical data")
     args = parser.parse_args()
 
     invocation = "{}-{}".format(time.strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3))
@@ -594,6 +629,9 @@ def main():
         raise SystemExit("--out must be a new or empty directory: {}".format(out))
     out.mkdir(parents=True, exist_ok=True)
     args.target_dir = args.target_dir.resolve()
+    if args.seed is None:
+        args.seed = secrets.token_hex(8)
+    log("seed {}".format(args.seed))
     if args.no_build:
         paths = {
             "repl": args.target_dir / "debug" / "mcp-repl",
@@ -615,14 +653,14 @@ def main():
         for case in parse_cases(args.cases):
             for host in hosts:
                 for rep in range(1, args.reps + 1):
-                    run = Run(out, case, host, rep, paths, invocation)
+                    run = Run(out, case, host, rep, paths, invocation, args.seed)
                     log("running {}".format(run.id))
                     try:
                         result = execute(run, args)
                     except Exception:  # noqa: BLE001 - one bad run must not end the matrix
                         detail = traceback.format_exc()
                         log(detail)
-                        result = failed_result(run, "harness error: " + detail.strip().splitlines()[-1])
+                        result = failed_result(run, "harness error: " + detail.strip().splitlines()[-1], args.arm)
                     sink.write(json.dumps(result) + "\n")
                     sink.flush()
                     results.append(result)

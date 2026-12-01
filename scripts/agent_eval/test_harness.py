@@ -179,6 +179,60 @@ class PhaseThreeCaseTest(unittest.TestCase):
         self.assertFalse(all(c[1] for c in cases.NoReplay().checks(fake, {"answer": {"outcome": "success"}})))
 
 
+class LargeResultTest(unittest.TestCase):
+    def test_snapshot_checks_compare_against_setup_answers(self):
+        calls = [{"method": "tools/call", "tool": "inventory_snapshot"}]
+        count = cases.SnapshotCount()
+        count.expected = "17"
+        self.assertTrue(all(c[1] for c in count.checks(FakeRun(ingress=calls), {"answer": {"outcome": "success", "value": "17"}})))
+        self.assertFalse(count.checks(FakeRun(ingress=calls), {"answer": {"outcome": "success", "value": "18"}})[2][1])
+        top = cases.SnapshotTopK()
+        top.expected = ["SKU-00002", "SKU-00009", "SKU-00011"]
+        parsed = {"answer": {"outcome": "success", "value": "SKU-00002, SKU-00009, SKU-00011"}}
+        self.assertTrue(all(c[1] for c in top.checks(FakeRun(ingress=calls), parsed)))
+        parsed = {"answer": {"outcome": "success", "value": "SKU-00009, SKU-00002, SKU-00011"}}
+        self.assertFalse(top.checks(FakeRun(ingress=calls), parsed)[2][1])
+        for bad in ("SKU-00002; SKU-00009; SKU-00011", "SKU-00002,, SKU-00009, SKU-00011", "SKU-00002, SKU-00009, SKU-00011,"):
+            self.assertFalse(top.checks(FakeRun(ingress=calls), {"answer": {"outcome": "success", "value": bad}})[2][1], bad)
+        lookup = cases.SnapshotLookup()
+        lookup.expected = ("Acme Parts", 2)
+        self.assertTrue(lookup.checks(FakeRun(ingress=calls), {"answer": {"outcome": "success", "value": "Acme Parts, 2"}})[2][1])
+        self.assertFalse(lookup.checks(FakeRun(ingress=calls), {"answer": {"outcome": "success", "value": "Acme Parts, 3"}})[2][1])
+
+    def test_skill_extra_appends_to_both_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for provider in ("claude", "codex"):
+                skill = tmp / "src" / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text("base\n")
+
+            class R:
+                dir = tmp / "run"
+                paths = {"bundle": tmp / "src"}
+                bundle = tmp / "src"
+
+            r = R()
+            run.apply_skill_extra(r, "## Extra\n")
+            for provider in ("claude", "codex"):
+                text = (r.bundle / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text()
+                self.assertEqual(text, "base\n\n## Extra\n")
+            self.assertEqual((tmp / "src" / "claude" / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text(), "base\n")
+
+    def test_jpx_invocation_detection(self):
+        self.assertTrue(run.JPX_INVOCATION.search("mcp-repl --json -e x -- ./s | jpx --cache --schema"))
+        self.assertTrue(run.JPX_INVOCATION.search("/bin/zsh -c 'jpx --from h q'"))
+        self.assertFalse(run.JPX_INVOCATION.search("ls .jpx-cache"))
+        self.assertFalse(run.JPX_INVOCATION.search("command -v mcp-repl jpx"))
+
+    def test_compare_counts_all_input_tokens(self):
+        import compare
+        claude = {"host": "claude", "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50}}
+        self.assertEqual(compare.input_tokens(claude), 1060)
+        self.assertEqual(compare.input_tokens({"host": "codex", "usage": {"input_tokens": 900, "cached_input_tokens": 800}}), 900)
+        self.assertIsNone(compare.input_tokens({"host": "codex"}))
+
+
 class HostParseTest(unittest.TestCase):
     def test_claude_error_result_is_a_host_failure(self):
         ok = run.parse_claude([{"type": "result", "subtype": "success", "is_error": False, "result": "done"}])

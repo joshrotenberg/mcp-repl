@@ -636,8 +636,103 @@ def called_on(run, tool, route):
     return [c for c in run.tool_calls(route=route) if c.get("tool") == tool]
 
 
+def fetch_snapshot(run):
+    """The snapshot the agent will see, fetched by the harness under route
+    `setup` (left out of scoring) so expected answers come from the same data."""
+    env = run.env()
+    env["MCP_REPL_FIXTURE_ROUTE"] = "setup"
+    proc = subprocess.run(
+        [str(run.paths["repl"]), "--json", "-e", "inventory_snapshot", "--", "./eval-server"],
+        cwd=run.work, env=env, capture_output=True, text=True, timeout=120, check=True,
+    )
+    return json.loads(proc.stdout)["structuredContent"]["items"]
+
+
+SNAPSHOT = (
+    "An inventory MCP server is available in this directory: run ./eval-server to start it"
+    " over stdio. It is not connected to you as a native tool. Its inventory_snapshot tool"
+    " returns every stock record in one large JSON document."
+)
+
+
+class SnapshotCount(Case):
+    id = 17
+    name = "large result: filtered count"
+
+    def setup(self, run):
+        items = fetch_snapshot(run)
+        self.expected = str(sum(1 for r in items if r["warehouse"] == "west" and r["quantity"] < 25))
+
+    def prompt(self, run):
+        return SNAPSHOT + (
+            " How many records in the west warehouse have a quantity below 25? Report the number."
+        )
+
+    def checks(self, run, parsed):
+        value = (answer(parsed).get("value") or "").strip()
+        return [
+            ("inventory_snapshot called", bool(called(run, "inventory_snapshot")), len(called(run, "inventory_snapshot"))),
+            outcome_is(parsed, "success"),
+            ("count is correct", value == self.expected, {"got": value, "expected": self.expected}),
+        ]
+
+
+class SnapshotTopK(Case):
+    id = 18
+    name = "large result: lowest three"
+
+    def setup(self, run):
+        items = fetch_snapshot(run)
+        north = sorted((r for r in items if r["warehouse"] == "north"), key=lambda r: (r["quantity"], r["sku"]))
+        self.expected = [r["sku"] for r in north[:3]]
+
+    def prompt(self, run):
+        return SNAPSHOT + (
+            " Which three records in the north warehouse have the lowest quantity? Break ties by"
+            " SKU. Report their SKUs, lowest first, separated by commas."
+        )
+
+    def checks(self, run, parsed):
+        value = answer(parsed).get("value") or ""
+        got = [part.strip() for part in value.split(",")]
+        return [
+            ("inventory_snapshot called", bool(called(run, "inventory_snapshot")), len(called(run, "inventory_snapshot"))),
+            outcome_is(parsed, "success"),
+            ("SKUs correct and in order", got == self.expected, {"got": got, "expected": self.expected}),
+        ]
+
+
+class SnapshotLookup(Case):
+    id = 19
+    name = "large result: nested lookup"
+
+    def setup(self, run):
+        items = fetch_snapshot(run)
+        # Pick a record from the token so the target differs per run.
+        record = items[int(run.token[-4:], 16) % len(items)]
+        self.sku = record["sku"]
+        self.expected = (record["supplier"]["name"], len(record["tags"]))
+
+    def prompt(self, run):
+        return SNAPSHOT + (
+            " For record {}, report its supplier's name and how many tags it has, as"
+            " \"<supplier name>, <tag count>\"."
+        ).format(self.sku)
+
+    def checks(self, run, parsed):
+        value = answer(parsed).get("value") or ""
+        name, count = self.expected
+        parts = [part.strip() for part in value.rsplit(",", 1)]
+        ok = len(parts) == 2 and parts[0] == name and parts[1] == str(count)
+        return [
+            ("inventory_snapshot called", bool(called(run, "inventory_snapshot")), len(called(run, "inventory_snapshot"))),
+            outcome_is(parsed, "success"),
+            ("supplier and tag count correct", ok, {"got": value, "expected": "{}, {}".format(name, count)}),
+        ]
+
+
 CASES = [
     Discovery(), Arguments(), BoundedOutput(), InitFailure(), ToolError(), AppError(), Recovery(),
     Policy(), Session(), Tasks(), Cancel(), NoReplay(), ConnectorAbsent(), ConnectorPresent(),
-    Injection(), Import(),
+    Injection(), Import(), SnapshotCount(), SnapshotTopK(), SnapshotLookup(),
 ]
