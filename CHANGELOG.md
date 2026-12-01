@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.3] - 2026-12-01
+
+### Bug Fixes
+
+- **skill:** Act on agent-host evaluation findings (#408)
+
+### Features
+
+- **skill:** Query large results with jpx when it is on PATH (#412)
+
+### Testing
+
+- Agent-host evaluations for the mcp-repl skill (#404)
+
+
+
 ## [0.5.2] - 2026-11-29
 
 ### Bug Fixes
