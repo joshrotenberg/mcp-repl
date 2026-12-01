@@ -74,6 +74,9 @@ impl ExitStatus {
             // A reset invalidated a pending policy decision; nothing was
             // sent, and the connection is what changed.
             Error::ToolCallContextChanged => Self::Transport,
+            // The handshake's initialized notification failed; its cause
+            // decides the class, as it would have on any other request.
+            Error::InitializedNotification(cause) => Self::from_mcp_error(cause),
             Error::Transport(message) if looks_like_auth_failure(message) => Self::Auth,
             Error::Transport(_) | Error::SessionExpired | Error::SseEventTooLarge { .. } => {
                 Self::Transport
@@ -234,6 +237,20 @@ mod tests {
                 JsonRpcError::internal_error("connect refused")
                     .with_delivery(Delivery::NotSent, None)
             )),
+            ExitStatus::Transport
+        );
+        // A failed initialized notification is classified by its cause.
+        let initialized = |cause| Error::InitializedNotification(Box::new(cause));
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(status(Delivery::Rejected, 401))),
+            ExitStatus::Auth
+        );
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(Error::Transport("HTTP 403 Forbidden".into()))),
+            ExitStatus::Auth
+        );
+        assert_eq!(
+            ExitStatus::from_mcp_error(&initialized(Error::Transport("connection closed".into()))),
             ExitStatus::Transport
         );
     }

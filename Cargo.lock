@@ -2799,7 +2799,7 @@ checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
 [[package]]
 name = "tower-mcp"
 version = "0.30.0"
-source = "git+https://github.com/joshrotenberg/tower-mcp?rev=bc907c9#bc907c9253ba8fc520fe3bd4e1aba108f534370c"
+source = "git+https://github.com/joshrotenberg/tower-mcp?rev=b1f9b1d#b1f9b1df1680b3d8c54763eb0a4ca2b54f844ac3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2833,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "tower-mcp-types"
 version = "0.30.0"
-source = "git+https://github.com/joshrotenberg/tower-mcp?rev=bc907c9#bc907c9253ba8fc520fe3bd4e1aba108f534370c"
+source = "git+https://github.com/joshrotenberg/tower-mcp?rev=b1f9b1d#b1f9b1df1680b3d8c54763eb0a4ca2b54f844ac3"
 dependencies = [
  "base64 0.23.1",
  "indexmap",

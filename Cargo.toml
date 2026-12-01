@@ -110,5 +110,5 @@ schemars = "1.2"
 # and subscription tracking (tower-mcp#1732, #1733, #1734). Replace with the
 # released version before merging.
 [patch.crates-io]
-tower-mcp = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "bc907c9" }
-tower-mcp-types = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "bc907c9" }
+tower-mcp = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "b1f9b1d" }
+tower-mcp-types = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "b1f9b1d" }
