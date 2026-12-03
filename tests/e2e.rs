@@ -3031,7 +3031,6 @@ async fn exercise_http_cancellation(fixture: &Path, protocol: &str) {
     let started_file = temp.path().join("started");
     let ended_file = temp.path().join("ended");
     let config_file = temp.path().join("config.toml");
-    let stdout_file = temp.path().join("stdout");
     std::fs::write(&config_file, "").expect("write isolated config");
     let mut server = test_command(fixture)
         .args(["--http", "--session-driver"])
@@ -3056,7 +3055,7 @@ async fn exercise_http_cancellation(fixture: &Path, protocol: &str) {
         .arg(&config_file)
         .args(["--http", &url])
         .stdin(std::process::Stdio::piped())
-        .stdout(std::fs::File::create(&stdout_file).expect("create stdout capture"))
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -3092,11 +3091,11 @@ async fn exercise_http_cancellation(fixture: &Path, protocol: &str) {
         .await
         .expect("call a tool after the cancellation");
     drop(stdin);
-    tokio::time::timeout(CASE_TIMEOUT, child.wait())
+    let output = tokio::time::timeout(CASE_TIMEOUT, child.wait_with_output())
         .await
         .expect("HTTP cancellation case timed out")
         .expect("wait for HTTP cancellation case");
-    let stdout = std::fs::read_to_string(&stdout_file).expect("read stdout capture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("server tool: plugin"),
         "{protocol}: the session did not survive the cancellation:\n{stdout}"
