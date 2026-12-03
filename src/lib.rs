@@ -3926,20 +3926,20 @@ fn http_transport(
     url: String,
     config: HttpClientConfig,
     oauth: Option<OAuthRuntime>,
-) -> HttpClientTransport {
+) -> TracingTransport<HttpClientTransport> {
     let transport = HttpClientTransport::with_config(url, config);
     let transport = if host_input::enabled() {
         transport.disable_session_recovery()
     } else {
         transport
     };
-    match oauth {
+    TracingTransport::http(match oauth {
         Some(oauth) => transport.with_scope_aware_token_provider(
             oauth.flow,
             OAuthScopeEscalationConfig::new(oauth.scopes).max_attempts(2),
         ),
         None => transport,
-    }
+    })
 }
 
 fn http_connector(
@@ -3963,10 +3963,7 @@ fn http_connector(
         Box::pin(async move {
             let client = client_builder(protocol, policy.as_ref())
                 .map_err(|error| tower_mcp::Error::Transport(error.to_string()))?
-                .connect(
-                    TracingTransport::new(http_transport(url, config, oauth)),
-                    handler,
-                )
+                .connect(http_transport(url, config, oauth), handler)
                 .await?;
             let info = establish_connection_retrying(&client, protocol).await?;
             Ok((client, info))
@@ -4263,11 +4260,7 @@ impl ConnectRuntime {
                                         tower_mcp::Error::Transport(error.to_string())
                                     })?
                                     .connect(
-                                        TracingTransport::new(http_transport(
-                                            url,
-                                            http_config,
-                                            oauth,
-                                        )),
+                                        http_transport(url, http_config, oauth),
                                         make_handler().with_host(host),
                                     )
                                     .await
@@ -6036,7 +6029,7 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
                             client_builder(protocol, policy.as_ref())
                                 .map_err(|error| tower_mcp::Error::Transport(error.to_string()))?
                                 .connect(
-                                    TracingTransport::new(http_transport(url, config, oauth)),
+                                    http_transport(url, config, oauth),
                                     make_handler().with_host(host),
                                 )
                                 .await
@@ -6573,10 +6566,10 @@ fn backgroundable_tool(surface: &Arc<RwLock<Surface>>, line: &str) -> Option<Str
 /// Installing a handler at all is what keeps SIGINT from killing the process
 /// and skipping session shutdown.
 ///
-/// Dropping the command future is the cancellation: the request is no longer
-/// awaited and the REPL takes the next line. The server is not told to stop
-/// (see the note in the module docs), so a tool with side effects may still
-/// be running on the other end.
+/// Dropping the command future is the cancellation: the REPL takes the next
+/// line, and the client cancels the request it no longer awaits. Servers honor
+/// that on a best-effort basis, so a tool with side effects may still be
+/// running on the other end.
 #[allow(clippy::too_many_arguments)]
 async fn run_cancellable(
     session: &Arc<Session>,

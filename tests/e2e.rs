@@ -3021,6 +3021,89 @@ async fn exercise_cancellation() {
     );
 }
 
+/// Interrupting an HTTP call has to stop the server's handler while the REPL
+/// stays connected. Over HTTP that means closing the call's response stream,
+/// so the session is kept open here: exiting would close it regardless.
+#[cfg(unix)]
+async fn exercise_http_cancellation(fixture: &Path, protocol: &str) {
+    let temp = TempDir::new().expect("HTTP cancellation temp directory");
+    let ready_file = temp.path().join("ready");
+    let started_file = temp.path().join("started");
+    let ended_file = temp.path().join("ended");
+    let config_file = temp.path().join("config.toml");
+    let stdout_file = temp.path().join("stdout");
+    std::fs::write(&config_file, "").expect("write isolated config");
+    let mut server = test_command(fixture)
+        .args(["--http", "--session-driver"])
+        .env("MCP_REPL_FIXTURE_READY_FILE", &ready_file)
+        .env("MCP_REPL_FIXTURE_DRIVER_STALL_FILE", &started_file)
+        .env("MCP_REPL_FIXTURE_DRIVER_STALL_ENDED_FILE", &ended_file)
+        // Outlasts the wait below, so only a cancellation can end the call.
+        .env("MCP_REPL_FIXTURE_DRIVER_STALL_SECS", "60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn HTTP cancellation fixture");
+    let url = wait_for_file(&ready_file, "HTTP cancellation fixture").await;
+
+    let mut child = repl_command()
+        // The last call must not be served by a client rebuilt after the cancel.
+        .args(["--protocol", protocol, "--no-reconnect"])
+        .args(["--no-history", "--color", "never"])
+        .arg("--config")
+        .arg(&config_file)
+        .args(["--http", &url])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::fs::File::create(&stdout_file).expect("create stdout capture"))
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn HTTP cancellation case");
+    let mut stdin = child.stdin.take().expect("HTTP cancellation stdin");
+    stdin
+        .write_all(b"worker_stall\n")
+        .await
+        .expect("start the stalled call");
+    wait_for_file(&started_file, "the stalled call").await;
+
+    let pid = child.id().expect("HTTP cancellation pid").to_string();
+    let signalled = test_command("kill")
+        .args(["-INT", &pid])
+        .status()
+        .await
+        .expect("send SIGINT");
+    assert!(signalled.success(), "kill -INT {pid} failed");
+
+    let ended = wait_for_file(&ended_file, "the stalled call to end").await;
+    assert_eq!(
+        ended, "cancelled",
+        "{protocol}: the server kept running an interrupted call"
+    );
+    assert!(
+        child.try_wait().expect("poll the REPL").is_none(),
+        "{protocol}: the REPL exited, which closes the stream by itself"
+    );
+
+    // Only that call was cancelled: the same session still serves the next.
+    stdin
+        .write_all(b"plugin\n")
+        .await
+        .expect("call a tool after the cancellation");
+    drop(stdin);
+    tokio::time::timeout(CASE_TIMEOUT, child.wait())
+        .await
+        .expect("HTTP cancellation case timed out")
+        .expect("wait for HTTP cancellation case");
+    let stdout = std::fs::read_to_string(&stdout_file).expect("read stdout capture");
+    assert!(
+        stdout.contains("server tool: plugin"),
+        "{protocol}: the session did not survive the cancellation:\n{stdout}"
+    );
+    server.kill().await.expect("stop HTTP cancellation fixture");
+}
+
 /// Terminal Ctrl-C targets the foreground process group, not only the REPL.
 /// Exercise both ways of spawning a server, with a real child that would die
 /// from SIGINT rather than an in-process demo sharing the REPL's handler.
@@ -6024,6 +6107,10 @@ async fn published_cli_covers_transports_and_protocol_lifecycles() {
         exercise_respond_needs_the_final_lifecycle().await;
         #[cfg(unix)]
         exercise_cancellation().await;
+        #[cfg(unix)]
+        exercise_http_cancellation(&fixture, "final").await;
+        #[cfg(unix)]
+        exercise_http_cancellation(&fixture, "stable").await;
         #[cfg(unix)]
         exercise_stdio_group_cancellation(&fixture, false).await;
         #[cfg(unix)]
