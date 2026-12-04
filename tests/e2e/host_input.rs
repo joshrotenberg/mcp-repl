@@ -296,7 +296,7 @@ async fn exercise_usage_errors() {
     command.args(["--json", "--host-input-fd", &fd, "plugin", "status"]);
     let output = run(command, "host input with plugin management", CASE_TIMEOUT).await;
     assert_status(&output, 2, "host input with plugin management");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--host-input-fd is not applicable"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--host-input-fd cannot be used"));
 }
 
 async fn exercise_final(fixture: &Path, temp: &TempDir, config: &Path) {

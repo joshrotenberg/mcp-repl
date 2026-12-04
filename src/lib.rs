@@ -83,6 +83,7 @@ mod schema_contract;
 mod secure_file;
 mod server_stderr;
 mod session;
+mod skills;
 mod style;
 mod subscribe;
 mod surface_subscription;
@@ -191,7 +192,8 @@ EXAMPLES:
   mcp-repl -- ./my-server --stdio        spawn a stdio server
   mcp-repl .mcp.json:local               an entry from a client config
   mcp-repl --server prod                 a saved profile
-  mcp-repl plugin status                 inspect bundled plugin ownership
+  mcp-repl plugin install                install the skill in Claude Code and Codex
+  mcp-repl skills list                   guides for using mcp-repl
 
   mcp-repl --demo -e 'echo message=hi'   run REPL command syntax and exit
   mcp-repl --demo --json -e tools | jq   NDJSON for scripts
@@ -4788,62 +4790,67 @@ fn program_name() -> String {
         .to_string()
 }
 
-/// Advertise offline commands separately from the raw stdio parser.
+// The commands that need no server. They are kept apart from the raw stdio parser.
+// A doc comment here would replace the description in the root help.
+#[derive(clap::Subcommand)]
+enum OfflineCommand {
+    /// Install the mcp-repl skill in Claude Code and Codex
+    #[command(subcommand)]
+    Plugin(plugin::PluginCommand),
+    /// Read the guides for using mcp-repl
+    #[command(subcommand)]
+    Skills(skills::SkillsCommand),
+}
+
 fn root_command() -> clap::Command {
-    <Args as clap::CommandFactory>::command()
-        .disable_help_subcommand(true)
-        .subcommand_precedence_over_arg(true)
-        .subcommand(plugin::command())
+    use clap::Subcommand;
+    OfflineCommand::augment_subcommands(
+        <Args as clap::CommandFactory>::command()
+            .disable_help_subcommand(true)
+            .subcommand_precedence_over_arg(true),
+    )
+    .subcommand_required(false)
+    .arg_required_else_help(false)
 }
 
-fn plugin_candidate(args: &Args) -> bool {
-    args.command.first().is_some_and(|word| word == "plugin")
-        && !args.demo
-        && args.http.is_none()
-        && args.server.is_none()
-        && args.exec.is_empty()
-        && !args.list_servers
-        && !args.scan
-        && args.completions.is_none()
-        && !args.man
-}
-
-fn plugin_matches(
+fn offline_command(
     argv: &[std::ffi::OsString],
     args: &Args,
-) -> Result<Option<clap::ArgMatches>, clap::Error> {
-    if !plugin_candidate(args) {
+) -> Result<Option<OfflineCommand>, clap::Error> {
+    let candidate = args
+        .command
+        .first()
+        .is_some_and(|word| ["plugin", "skills"].contains(&word.as_str()));
+    if !candidate
+        || args.demo
+        || args.http.is_some()
+        || args.server.is_some()
+        || !args.exec.is_empty()
+        || args.list_servers
+        || args.scan
+        || args.completions.is_some()
+        || args.man
+    {
         return Ok(None);
     }
     // A positional after the root `--` stays positional in both parsers.
     let matches = root_command().try_get_matches_from(argv)?;
-    if matches.subcommand_name() != Some("plugin") {
+    let Some(name) = matches.subcommand_name() else {
         return Ok(None);
-    }
+    };
     let root = root_command();
-    if args.host_input_fd.is_some() {
-        // Reject before plugin management can launch a provider process with
-        // an inherited descriptor we have not claimed.
-        return Err(clap::Error::raw(
-            clap::error::ErrorKind::ArgumentConflict,
-            "--host-input-fd is not applicable to plugin management",
-        )
-        .with_cmd(&root));
-    }
     for arg in root.get_arguments() {
-        let id = arg.get_id();
-        if id != "json"
-            && matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
-        {
-            let option = arg.get_long().unwrap_or(id.as_str());
+        let id = arg.get_id().as_str();
+        if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+            let option = arg.get_long().unwrap_or(id);
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                format!("--{option} is not applicable to plugin management"),
+                format!("--{option} cannot be used before `{name}`\n"),
             )
             .with_cmd(&root));
         }
     }
-    Ok(Some(matches))
+    <OfflineCommand as clap::FromArgMatches>::from_arg_matches(&matches).map(Some)
 }
 
 /// `--completions <shell>`: a completion script on stdout.
@@ -4868,17 +4875,6 @@ fn render_man_page() -> Result<Vec<u8>, String> {
         .map_err(|error| format!("could not render the man page: {error}"))?;
 
     use std::io::Write;
-    writeln!(page, ".SH \"PLUGIN MANAGEMENT\"").map_err(|error| error.to_string())?;
-    writeln!(
-        page,
-        "mcp-repl plugin <install|update|uninstall|status> [\\-\\-provider <claude|codex|both>] [\\-\\-json] [\\-\\-dry\\-run]"
-    )
-    .map_err(|error| error.to_string())?;
-    writeln!(
-        page,
-        "Install, update, and uninstall require an explicit provider. Status and dry run inspect local ownership without contacting a provider or MCP server."
-    )
-    .map_err(|error| error.to_string())?;
     writeln!(page, ".SH \"REPL BUILT-INS\"").map_err(|error| error.to_string())?;
     writeln!(
         page,
@@ -5182,44 +5178,34 @@ fn resolve_import(args: &Args) -> Option<import_config::ImportedConnection> {
     )
 }
 
-/// Whether a program name could be executed, so a missing one can be reported
+/// The file a program name would run, so a missing one can be reported
 /// as itself rather than as a transport failure.
 ///
 /// Existence rather than executability: a file that is present but not
 /// executable fails later with its own accurate message, while an absent one
 /// is the case that currently surfaces as `No such file or directory` with no
 /// mention of what was being run.
-fn program_is_runnable(program: &str) -> bool {
+fn find_program(program: &str) -> Option<std::path::PathBuf> {
     if program.contains('/') || program.contains('\\') {
-        return std::path::Path::new(program).is_file();
+        return Some(std::path::PathBuf::from(program)).filter(|path| path.is_file());
     }
-    #[cfg(windows)]
-    let executable_extensions = std::env::var_os("PATHEXT")
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
-        .to_string_lossy()
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(program);
-                #[cfg(windows)]
-                {
-                    candidate.is_file()
-                        || (candidate.extension().is_none()
-                            && executable_extensions.iter().any(|extension| {
-                                let mut candidate = candidate.clone().into_os_string();
-                                candidate.push(extension);
-                                std::path::Path::new(&candidate).is_file()
-                            }))
-                }
-                #[cfg(not(windows))]
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
+    let mut names = vec![program.to_owned()];
+    // Windows runs `name.exe` or `name.cmd`, and npm puts a shell script called
+    // `name` beside them.
+    if cfg!(windows) && std::path::Path::new(program).extension().is_none() {
+        let extensions =
+            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        let extensions = extensions
+            .split(';')
+            .filter(|extension| !extension.is_empty());
+        names.splice(
+            0..0,
+            extensions.map(|extension| format!("{program}{extension}")),
+        );
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| path.is_file())
 }
 
 /// The flag a bare word was probably meant to be, for `mcp-repl demo`.
@@ -5338,13 +5324,14 @@ pub fn run_cli() {
         }
         error.exit()
     });
-    if let Some(matches) = plugin_matches(&argv, &args).unwrap_or_else(|error| error.exit()) {
-        let plugin = matches.subcommand_matches("plugin").expect("plugin route");
-        let status = plugin::run(plugin, args.json);
-        if status != ExitStatus::Success {
+    match offline_command(&argv, &args).unwrap_or_else(|error| error.exit()) {
+        Some(OfflineCommand::Plugin(command)) => {
+            let status = plugin::run(command)
+                .unwrap_or_else(|error| exit_with_error(ExitStatus::Usage, &error.to_string()));
             std::process::exit(status.code());
         }
-        return;
+        Some(OfflineCommand::Skills(command)) => return skills::run(command),
+        None => {}
     }
     if args.host_input_fd.is_none() {
         init_tracing(&args);
@@ -5751,7 +5738,7 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
             std::process::exit(ExitStatus::Success as i32);
         }
         (None, None) if !args.command.is_empty() => {
-            if !program_is_runnable(&args.command[0]) {
+            if find_program(&args.command[0]).is_none() {
                 exit_with_error(
                     ExitStatus::Usage,
                     &explain_unrunnable_program(&args.command),
@@ -11849,18 +11836,18 @@ mod tests {
     fn a_program_is_runnable_by_path_or_by_name() {
         // Bare names are searched on PATH.
         #[cfg(unix)]
-        assert!(program_is_runnable("sh"));
+        assert!(find_program("sh").is_some());
         #[cfg(windows)]
-        assert!(program_is_runnable("cmd"));
-        assert!(!program_is_runnable("mcp-repl-definitely-not-installed"));
+        assert!(find_program("cmd").is_some());
+        assert!(find_program("mcp-repl-definitely-not-installed").is_none());
         // Anything with a separator is taken as a path and not searched.
-        assert!(!program_is_runnable("./mcp-repl-definitely-not-here"));
+        assert!(find_program("./mcp-repl-definitely-not-here").is_none());
         #[cfg(unix)]
-        assert!(program_is_runnable("/bin/sh"));
+        assert!(find_program("/bin/sh").is_some());
         #[cfg(windows)]
-        assert!(program_is_runnable(
-            &std::env::var("COMSPEC").expect("Windows command processor")
-        ));
+        assert!(
+            find_program(&std::env::var("COMSPEC").expect("Windows command processor")).is_some()
+        );
     }
 
     #[test]
@@ -13353,49 +13340,45 @@ world",
 }
 
 #[cfg(test)]
-mod plugin_routing_tests {
+mod offline_command_tests {
     use super::*;
 
+    fn route(words: &[&str]) -> Result<Option<OfflineCommand>, clap::Error> {
+        let argv: Vec<_> = std::iter::once(&"mcp-repl")
+            .chain(words)
+            .map(std::ffi::OsString::from)
+            .collect();
+        offline_command(&argv, &Args::try_parse_from(&argv).unwrap())
+    }
+
     #[test]
-    fn plugin_routing_preserves_connection_selectors_and_raw_argv() {
+    fn connection_selectors_and_raw_argv_keep_the_reserved_words() {
         for words in [
-            vec!["--demo", "plugin", "--help"],
-            vec!["--server", "fixture", "plugin", "--help"],
-            vec!["--http", "https://example.test/mcp", "plugin", "--help"],
-            vec!["-e", "tools", "plugin", "--help"],
-            vec!["--list-servers", "plugin"],
-            vec!["--", "plugin", "--help", "literal argument", "--"],
-            vec!["fixture", "plugin", "--help"],
+            &["--demo", "plugin", "--help"][..],
+            &["--server", "fixture", "plugin", "--help"],
+            &["--http", "https://example.test/mcp", "skills", "--help"],
+            &["-e", "tools", "plugin", "--help"],
+            &["--list-servers", "plugin"],
+            &["--", "skills", "--help", "literal argument", "--"],
+            &["fixture", "plugin", "--help"],
         ] {
-            let argv: Vec<_> = std::iter::once("mcp-repl")
-                .chain(words)
-                .map(std::ffi::OsString::from)
-                .collect();
-            let args = Args::try_parse_from(&argv).unwrap();
-            assert!(plugin_matches(&argv, &args).unwrap().is_none(), "{argv:?}");
-            if argv[1] == "--" {
-                assert_eq!(args.command, ["plugin", "--help", "literal argument", "--"]);
-            }
+            assert!(route(words).unwrap().is_none(), "{words:?}");
         }
     }
 
     #[test]
-    fn plugin_routing_rejects_mcp_options_before_reading_any_secrets() {
-        let argv =
-            ["mcp-repl", "--bearer-fd", "999", "plugin", "status"].map(std::ffi::OsString::from);
-        let args = Args::try_parse_from(&argv).unwrap();
-        let error = plugin_matches(&argv, &args).unwrap_err();
-        assert!(error.to_string().contains("--bearer-fd is not applicable"));
-        let argv =
-            ["mcp-repl", "--json", "plugin", "status", "--json"].map(std::ffi::OsString::from);
-        let args = Args::try_parse_from(&argv).unwrap();
-        let matches = plugin_matches(&argv, &args).unwrap().unwrap();
-        assert!(args.json);
-        let action = matches
-            .subcommand_matches("plugin")
-            .unwrap()
-            .subcommand_matches("status")
+    fn mcp_options_are_rejected_before_reading_any_secrets() {
+        let error = route(&["--bearer-fd", "999", "plugin", "status"])
+            .err()
             .unwrap();
-        assert!(action.get_flag("plugin-json"));
+        assert!(error.to_string().contains("--bearer-fd cannot be used"));
+        assert!(matches!(
+            route(&["plugin", "status", "--json"]),
+            Ok(Some(OfflineCommand::Plugin(_)))
+        ));
+        assert!(matches!(
+            route(&["skills", "list"]),
+            Ok(Some(OfflineCommand::Skills(_)))
+        ));
     }
 }
