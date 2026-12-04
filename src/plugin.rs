@@ -159,16 +159,12 @@ impl Host {
         let marketplaces = self
             .marketplaces()
             .unwrap_or_else(|error| error.to_string());
-        if let Err(error) = self.change(&["marketplace", "add", root], dry_run) {
-            // Codex refuses a marketplace that is registered from another folder.
-            if !marketplaces.contains(MARKETPLACE) || lists(&marketplaces, &self.root) {
-                return Err(error);
-            }
-            // The plugin may not be installed.
+        if marketplaces.contains(MARKETPLACE) && !lists(&marketplaces, &self.root) {
+            // Codex refuses to move a marketplace. The plugin may not be installed.
             let _ = self.change(&[self.remove_verb(), PLUGIN], dry_run);
             self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
-            self.change(&["marketplace", "add", root], dry_run)?;
         }
+        self.change(&["marketplace", "add", root], dry_run)?;
         match self.provider {
             Provider::Claude => {
                 self.change(&["install", PLUGIN], dry_run)?;

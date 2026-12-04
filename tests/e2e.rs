@@ -3844,7 +3844,7 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
     assert_eq!(
         host_log("codex"),
         format!(
-            "{list}{add}\nplugin remove mcp-repl@mcp-repl-bundled\n\
+            "{list}plugin remove mcp-repl@mcp-repl-bundled\n\
              plugin marketplace remove mcp-repl-bundled\n{add}\n\
              plugin add mcp-repl@mcp-repl-bundled\n"
         )
