@@ -577,8 +577,22 @@ fn with_session_driver_tools(router: McpRouter) -> McpRouter {
         .tool(
             ToolBuilder::new("worker_stall")
                 .extractor_handler((), |RawArgs(_): RawArgs| async move {
+                    // Reports how the call ended, including when the server
+                    // drops it because the client cancelled.
+                    struct Ended(&'static str);
+                    impl Drop for Ended {
+                        fn drop(&mut self) {
+                            write_marker("MCP_REPL_FIXTURE_DRIVER_STALL_ENDED_FILE", self.0);
+                        }
+                    }
+                    let mut ended = Ended("cancelled");
                     write_marker("MCP_REPL_FIXTURE_DRIVER_STALL_FILE", b"started");
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let seconds = std::env::var("MCP_REPL_FIXTURE_DRIVER_STALL_SECS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(3);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    ended.0 = "completed";
                     Ok(CallToolResult::text("late fixture result"))
                 })
                 .build(),
