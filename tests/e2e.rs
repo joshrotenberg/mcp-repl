@@ -3734,68 +3734,7 @@ async fn exercise_bearer_fd(fixture: &Path, temp: &TempDir) {
     assert!(!error.contains("fd-secret"));
 }
 
-// Fixture inputs have the same explicit size bound as production. The older
-// bundle setup only substitutes a known version in known text files; it does
-// not need a general receipt parser or receipt-controlled filesystem paths.
-fn read_plugin_text(path: &Path) -> String {
-    use std::io::Read;
-    const LIMIT: u64 = 1024 * 1024;
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .unwrap()
-        .take(LIMIT + 1)
-        .read_to_string(&mut text)
-        .unwrap();
-    assert!(text.len() as u64 <= LIMIT, "fixture input exceeds limit");
-    text
-}
-
-// Model a receipt and provider cache created by a previous executable.
-fn simulate_older_plugin_bundle(state: &Path, profile: &Path, provider: &str, version: &str) {
-    let old_version = "0.0.1+bundle.old";
-    let cache_name = |version: &str| {
-        if provider == "claude" {
-            version.replace('+', "-")
-        } else {
-            version.to_owned()
-        }
-    };
-    let cache_root = profile.join("plugins/cache/mcp-repl-bundled/mcp-repl");
-    let old_cache = cache_root.join(cache_name(old_version));
-    std::fs::rename(cache_root.join(cache_name(version)), &old_cache).unwrap();
-    let source = state.join(provider);
-    let catalog = if provider == "claude" {
-        ".claude-plugin/marketplace.json"
-    } else {
-        ".agents/plugins/marketplace.json"
-    };
-    for path in [
-        source.join(catalog),
-        source.join("plugins/mcp-repl/.claude-plugin/plugin.json"),
-        source.join("plugins/mcp-repl/plugin.json"),
-        source.join("plugins/mcp-repl/skills/mcp-repl/SKILL.md"),
-        old_cache.join(".claude-plugin/plugin.json"),
-        old_cache.join("plugin.json"),
-        old_cache.join("skills/mcp-repl/SKILL.md"),
-        state.join(format!("{provider}.json")),
-    ] {
-        let text = read_plugin_text(&path);
-        // Skills/catalogs have no version; plugin manifests/receipt must contain it.
-        if !matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("SKILL.md" | "marketplace.json")
-        ) {
-            assert!(text.contains(version), "fixture version missing");
-        }
-        std::fs::write(path, text.replace(version, old_version)).unwrap();
-    }
-    std::fs::write(profile.join("installed"), old_version).unwrap();
-}
-
-async fn exercise_plugin_manager(fixture: &Path, temp: &TempDir) {
-    #[cfg(not(windows))]
-    let root = temp.path().canonicalize().unwrap().join("plugin workspace");
-    #[cfg(windows)]
+async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
     let root = temp.path().join("plugin workspace");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -3806,370 +3745,162 @@ async fn exercise_plugin_manager(fixture: &Path, temp: &TempDir) {
         )
         .unwrap();
     }
-    let state = root.join("state");
-    let claude = root.join("claude-profile");
-    let codex = root.join("codex-profile");
-    #[cfg(unix)]
-    let (selected_state, selected_claude) = {
-        // Resolve the selected state and profile roots, including missing
-        // components below a linked directory.
-        let state_link = root.join("state-link");
-        let profile_link = root.join("profile-link");
-        std::os::unix::fs::symlink(&root, &state_link).unwrap();
-        std::os::unix::fs::symlink(&root, &profile_link).unwrap();
-        (
-            state_link.join("state"),
-            profile_link.join("claude-profile"),
-        )
-    };
-    #[cfg(not(unix))]
-    let (selected_state, selected_claude) = (state.clone(), claude.clone());
-    let isolated = || {
+    let isolated = |args: &[&str]| {
         let mut command = repl_command();
         command
-            .current_dir(&root)
+            .args(args)
+            .current_dir(&bin)
             .env("PATH", &bin)
             .env("HOME", &root)
             .env("USERPROFILE", &root)
             .env("APPDATA", &root)
-            .env("LOCALAPPDATA", &selected_state)
+            .env("LOCALAPPDATA", &root)
             .env("XDG_CONFIG_HOME", &root)
-            .env("XDG_STATE_HOME", &selected_state)
-            .env("CLAUDE_CONFIG_DIR", &selected_claude)
-            .env("CODEX_HOME", &codex)
-            .env("MCP_REPL_PLUGIN_FIXTURE", &root);
+            .env("XDG_STATE_HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env("MCP_BEARER", "synthetic-do-not-inherit")
+            .env("MCP_REPL_PLUGIN_FIXTURE", "1");
         command
     };
-    for (args, code, output_fragment) in [
+    let host_log = |name: &str| {
+        let path = bin.join(format!("{name}.log"));
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        log
+    };
+
+    for (args, code, fragment) in [
         (&["--help"][..], 0, "plugin"),
-        (&["plugin", "--help"], 0, "uninstall"),
-        (&["plugin", "install", "--help"], 0, "--provider"),
-        (&["plugin", "invalid-action"], 2, "invalid-action"),
-        (&["plugin", "install"], 2, "require --provider"),
+        (&["plugin", "install", "--help"], 0, "--host"),
+        (&["skills", "list"], 0, "configure\t"),
+        (&["skills", "show", "configure"], 0, "[servers.local]"),
+        (&["skills", "show", "missing"], 2, "sessions"),
+        (
+            &["plugin", "install", "--dry-run"],
+            0,
+            "run codex plugin add",
+        ),
         (
             &["--bearer-fd", "999", "plugin", "status"],
             2,
-            "--bearer-fd is not applicable",
-        ),
-        (&["--json", "plugin", "--json", "status"], 0, "unmanaged"),
-        (
-            &[
-                "plugin",
-                "install",
-                "--provider",
-                "both",
-                "--dry-run",
-                "--json",
-            ],
-            0,
-            "dry-run",
+            "--bearer-fd cannot be used",
         ),
     ] {
-        let mut command = isolated();
-        command.args(args);
-        let output = run(command, "offline plugin route", CASE_TIMEOUT).await;
-        assert_status(&output, code, "offline plugin route");
+        let output = run(isolated(args), "offline command", CASE_TIMEOUT).await;
+        assert_status(&output, code, "offline command");
         let text = if code == 0 {
             &output.stdout
         } else {
             &output.stderr
         };
         assert!(
-            String::from_utf8_lossy(text).contains(output_fragment),
+            String::from_utf8_lossy(text).contains(fragment),
             "{args:?}: {output:?}"
         );
     }
-    assert!(!state.exists());
-    assert!(!root.join("claude-trace").exists());
-    assert!(!root.join("codex-trace").exists());
+    let list = "plugin marketplace list --json\n";
+    assert_eq!(host_log("claude"), list);
+    assert_eq!(host_log("codex"), list);
 
-    assert!(!claude.exists());
-    assert!(!codex.exists());
-
-    let mut raw = isolated();
-    raw.args(["--", "plugin", "--help", "literal argument", "--"])
-        .env("MCP_REPL_FIXTURE_EXIT_FILE", root.join("raw-exit"));
+    // The reserved words still reach a server program or tool of that name.
+    let mut raw = isolated(&["--", "plugin", "--help", "literal argument", "--"]);
+    raw.env("MCP_REPL_FIXTURE_EXIT_FILE", root.join("raw-exit"));
     let output = run(raw, "explicit raw plugin executable", CASE_TIMEOUT).await;
     assert_success(&output, "explicit raw plugin executable");
     assert!(root.join("raw-exit").is_file());
-
     let profile = root.join("profile.toml");
     std::fs::write(
         &profile,
         format!(
-            "[servers.fixture]\ntransport = \"stdio\"\ncommand = [{}]\n",
+            "[servers.fixture]\ncommand = [{}]\n",
             serde_json::to_string(&fixture.display().to_string()).unwrap()
         ),
     )
     .unwrap();
-    let mut generated = isolated();
-    generated
-        .arg("--config")
-        .arg(profile)
-        .args(["--server", "fixture", "--json", "plugin"]);
+    let mut generated = isolated(&["--server", "fixture", "--json", "--config"]);
+    generated.arg(profile).arg("plugin");
     let output = run(generated, "generated plugin tool", CASE_TIMEOUT).await;
     assert_success(&output, "generated plugin tool");
     assert!(String::from_utf8_lossy(&output.stdout).contains("server tool: plugin"));
-    assert!(!root.join("claude-trace").exists());
-    assert!(!root.join("codex-trace").exists());
 
-    let mut both = isolated();
-    both.args(["plugin", "install", "--provider", "both", "--json"])
-        .env("MCP_BEARER", "synthetic-do-not-inherit")
-        .env("MCP_REPL_PLUGIN_FIXTURE_FAIL_CODEX", "1");
-    let output = run(both, "partial plugin install", CASE_TIMEOUT).await;
-    assert_status(&output, 3, "partial plugin install");
-    let partial = &json_lines(&output, "partial plugin install")[0];
+    // mcp-repl 0.5 registered Codex from another folder. Claude's CLI is broken,
+    // which must not stop the Codex install.
+    let old = root.join("mcp-repl").join("plugins");
+    std::fs::create_dir_all(old.join("codex")).unwrap();
+    std::fs::write(old.join("codex.json"), "{}").unwrap();
+    std::fs::write(
+        bin.join("codex.registered"),
+        old.join("codex").to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(bin.join("codex.installed"), "").unwrap();
+    std::fs::write(bin.join("claude.broken"), "").unwrap();
+    let output = run(isolated(&["plugin", "install"]), "upgrade", CASE_TIMEOUT).await;
+    assert_status(&output, 3, "upgrade");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("claude plugin marketplace add"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'));
+    let package = root.join("mcp-repl").join("plugin");
+    let add = format!("plugin marketplace add {}", package.join("codex").display());
     assert_eq!(
-        partial["providers"][0]["outcome"], "installed",
-        "report={partial}"
-    );
-    assert_eq!(partial["providers"][1]["outcome"], "error");
-    let version = partial["bundle_version"].as_str().unwrap();
-
-    for (action, provider, expected) in [
-        ("install", "codex", "installed"),
-        ("install", "both", "unchanged"),
-        ("update", "both", "unchanged"),
-    ] {
-        let mut command = isolated();
-        command.args(["plugin", action, "--provider", provider, "--json"]);
-        let output = run(command, action, CASE_TIMEOUT).await;
-        assert_success(&output, action);
-        let report = &json_lines(&output, action)[0];
-        for row in report["providers"].as_array().unwrap() {
-            assert_eq!(row["outcome"], expected);
-        }
-    }
-
-    let state_root = state.join("mcp-repl/plugins");
-    #[cfg(unix)]
-    {
-        let foreign = state_root
-            .join("codex")
-            .join("\u{1b}[2Juntrusted\u{7}\ncodex: installed - forged\t");
-        std::fs::write(&foreign, "preserve").unwrap();
-        let mut status = isolated();
-        status.args(["plugin", "status", "--provider", "codex"]);
-        let output = run(status, "sanitize plugin diagnostics", CASE_TIMEOUT).await;
-        assert_status(&output, 3, "sanitize plugin diagnostics");
-        assert!(!output.stdout.contains(&0x1b));
-        assert!(!output.stdout.contains(&0x07));
-        assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
-        assert!(String::from_utf8_lossy(&output.stdout).contains("unexpected entry"));
-        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "preserve");
-        std::fs::remove_file(foreign).unwrap();
-    }
-    simulate_older_plugin_bundle(&state_root, &claude, "claude", version);
-    simulate_older_plugin_bundle(&state_root, &codex, "codex", version);
-    let mut update = isolated();
-    update.args(["plugin", "update", "--provider", "both", "--json"]);
-    let output = run(update, "refresh from an older bundle", CASE_TIMEOUT).await;
-    assert_success(&output, "refresh from an older bundle");
-    let refreshed = &json_lines(&output, "refresh from an older bundle")[0];
-    assert_eq!(refreshed["providers"][0]["outcome"], "updated");
-    assert_eq!(refreshed["providers"][1]["outcome"], "updated");
-    assert!(
-        std::fs::read_to_string(root.join("claude-trace"))
-            .unwrap()
-            .contains("plugin update mcp-repl@mcp-repl-bundled --scope user")
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("codex-trace"))
-            .unwrap()
-            .matches("plugin add mcp-repl@mcp-repl-bundled")
-            .count(),
-        2
-    );
-
-    let cache_skill = codex
-        .join("plugins/cache/mcp-repl-bundled/mcp-repl")
-        .join(version)
-        .join("skills/mcp-repl/SKILL.md");
-    let original = std::fs::read(&cache_skill).unwrap();
-    std::fs::write(&cache_skill, "user edit").unwrap();
-    let unrelated = claude.join("keep-me");
-    std::fs::write(&unrelated, "unrelated data").unwrap();
-    let mut uninstall = isolated();
-    uninstall.args(["plugin", "uninstall", "--provider", "both", "--json"]);
-    let output = run(uninstall, "partial plugin uninstall", CASE_TIMEOUT).await;
-    assert_status(&output, 3, "partial plugin uninstall");
-    let report = &json_lines(&output, "partial plugin uninstall")[0];
-    assert_eq!(report["providers"][0]["outcome"], "uninstalled");
-    assert_eq!(report["providers"][1]["outcome"], "error");
-    assert_eq!(std::fs::read_to_string(&cache_skill).unwrap(), "user edit");
-    std::fs::write(&cache_skill, original).unwrap();
-
-    let mut uninstall = isolated();
-    uninstall.args(["plugin", "uninstall", "--provider", "both", "--json"]);
-    let output = run(uninstall, "finish plugin uninstall", CASE_TIMEOUT).await;
-    assert_success(&output, "finish plugin uninstall");
-    let report = &json_lines(&output, "finish plugin uninstall")[0];
-    assert_eq!(report["providers"][0]["outcome"], "unchanged");
-    assert_eq!(report["providers"][1]["outcome"], "uninstalled");
-    assert_eq!(
-        std::fs::read_to_string(unrelated).unwrap(),
-        "unrelated data"
-    );
-    assert!(!state.join("mcp-repl/plugins/claude").exists());
-    assert!(!state.join("mcp-repl/plugins/codex").exists());
-
-    let claude_cache = claude.join("plugins/cache/mcp-repl-bundled/mcp-repl");
-    let current = claude_cache.join(version.replace('+', "-"));
-    let old_marker = claude_cache.join("0.0.1-bundle.old/.orphaned_at");
-    let current_marker = current.join(".orphaned_at");
-    assert!(old_marker.is_file());
-    assert!(current_marker.is_file());
-    assert!(!codex.join("plugins/cache/mcp-repl-bundled").exists());
-
-    let mut status = isolated();
-    status.args(["plugin", "status", "--json"]);
-    let output = run(status, "status with retained cache", CASE_TIMEOUT).await;
-    assert_success(&output, "status with retained cache");
-    for row in json_lines(&output, "status with retained cache")[0]["providers"]
-        .as_array()
-        .unwrap()
-    {
-        assert_eq!(row["outcome"], "unmanaged");
-    }
-
-    // Verify retained bundled bytes before they can be reused during install.
-    let retained_skill = current.join("skills/mcp-repl/SKILL.md");
-    let retained = std::fs::read(&retained_skill).unwrap();
-    std::fs::write(&retained_skill, "user edit in retained cache").unwrap();
-    let before_calls = std::fs::read(root.join("claude-trace")).unwrap();
-    let mut reinstall = isolated();
-    reinstall.args(["plugin", "install", "--provider", "claude", "--json"]);
-    let output = run(reinstall, "reject edited retained cache", CASE_TIMEOUT).await;
-    assert_status(&output, 3, "reject edited retained cache");
-    assert_eq!(
-        std::fs::read(root.join("claude-trace")).unwrap(),
-        before_calls
-    );
-    assert_eq!(
-        std::fs::read_to_string(&retained_skill).unwrap(),
-        "user edit in retained cache"
-    );
-    std::fs::write(retained_skill, retained).unwrap();
-
-    // Claude may retain cache data. A second install can use the verified
-    // ownership record after the source and registration were removed.
-    let mut reinstall = isolated();
-    reinstall.args(["plugin", "install", "--provider", "claude", "--json"]);
-    let output = run(reinstall, "reinstall with retained cache", CASE_TIMEOUT).await;
-    assert_success(&output, "reinstall with retained cache");
-    assert_eq!(
-        json_lines(&output, "reinstall with retained cache")[0]["providers"][0]["outcome"],
-        "installed"
-    );
-
-    // Codex removed its cache and ownership receipt. The same state home can
-    // manage another profile, even if that profile directory is still absent.
-    assert!(!state_root.join("codex.json").exists());
-    assert!(state_root.join("codex.lock").is_file());
-    let other_codex = root.join("another-codex");
-    let mut install = isolated();
-    install
-        .env("CODEX_HOME", &other_codex)
-        .env("MCP_REPL_PLUGIN_FIXTURE_FAIL_AFTER_INSTALL", "1")
-        .args(["plugin", "install", "--provider", "codex", "--json"]);
-    let output = run(install, "uncertain plugin install", CASE_TIMEOUT).await;
-    assert_status(&output, 3, "uncertain plugin install");
-    assert!(other_codex.join("installed").is_file());
-    let pending = read_plugin_text(&state_root.join("codex.json"));
-    assert!(pending.contains("\"plugins/mcp-repl/plugin.json\":"));
-    std::fs::remove_file(state_root.join("codex/plugins/mcp-repl/plugin.json")).unwrap();
-    let before = std::fs::read(root.join("codex-trace")).unwrap();
-
-    for (args, outcome) in [
-        (&["plugin", "status"][..], "pending"),
-        (&["plugin", "update", "--dry-run"], "pending"),
-        (&["plugin", "install"], "error"),
-    ] {
-        let mut command = isolated();
-        command
-            .env("CODEX_HOME", &other_codex)
-            .args(args)
-            .args(["--provider", "codex", "--json"]);
-        let output = run(command, "pending plugin operation", CASE_TIMEOUT).await;
-        assert_status(&output, 3, "pending plugin operation");
-        let report = &json_lines(&output, "pending plugin operation")[0]["providers"][0];
-        assert_eq!(report["outcome"], outcome);
-        let message = report["message"].as_str().unwrap();
-        assert!(message.contains("previous operation (install)"));
-        let reported_receipt = message
-            .split_once("Inspect receipt ")
-            .and_then(|(_, rest)| rest.rsplit_once(". Inspect the same profile with "))
-            .map(|(path, _)| Path::new(path))
-            .unwrap_or_else(|| panic!("missing receipt path in {message:?}"));
-        assert_eq!(
-            reported_receipt.canonicalize().unwrap(),
-            state_root.join("codex.json").canonicalize().unwrap()
-        );
-    }
-    assert_eq!(std::fs::read(root.join("codex-trace")).unwrap(), before);
-
-    let default_state = root.join("default-state");
-    #[cfg(unix)]
-    {
-        let real_profile = root.join("linked-default-claude");
-        std::fs::create_dir(&real_profile).unwrap();
-        std::os::unix::fs::symlink(&real_profile, root.join(".claude")).unwrap();
-    }
-    for (action, claude_default, expected) in [
-        ("install", "unset", "installed"),
-        ("install", "empty", "unchanged"),
-        ("uninstall", "unset", "uninstalled"),
-    ] {
-        let mut command = isolated();
-        command
-            .env("XDG_STATE_HOME", &default_state)
-            .env("LOCALAPPDATA", &default_state)
-            .env_remove("CODEX_HOME")
-            .env("MCP_REPL_PLUGIN_FIXTURE_CLAUDE_DEFAULT", claude_default)
-            .args(["plugin", action, "--provider", "both", "--json"]);
-        if claude_default == "empty" {
-            command.env("CLAUDE_CONFIG_DIR", "");
-        } else {
-            command.env_remove("CLAUDE_CONFIG_DIR");
-        }
-        let output = run(
-            command,
-            "plugin lifecycle with default profiles",
-            CASE_TIMEOUT,
+        host_log("codex"),
+        format!(
+            "{list}plugin remove mcp-repl@mcp-repl-bundled\n\
+             plugin marketplace remove mcp-repl-bundled\n{add}\n\
+             plugin add mcp-repl@mcp-repl-bundled\n"
         )
-        .await;
-        assert_success(&output, "plugin lifecycle with default profiles");
-        let results =
-            &json_lines(&output, "plugin lifecycle with default profiles")[0]["providers"];
-        assert_eq!(results[0]["outcome"], expected);
-        assert_eq!(results[1]["outcome"], expected);
-    }
+    );
+    assert!(!old.join("codex").exists());
+    assert!(!old.join("codex.json").exists());
+    let skill = package.join("codex/mcp-repl/skills/mcp-repl");
+    assert!(skill.join("SKILL.md").is_file());
+    assert!(skill.join("scripts/session_driver.py").is_file());
 
-    let missing_state = root.join("deleted-profile-state");
-    let missing_profile = root.join("deleted-profile");
-    let mut install = isolated();
-    install
-        .env("XDG_STATE_HOME", &missing_state)
-        .env("LOCALAPPDATA", &missing_state)
-        .env("CODEX_HOME", &missing_profile)
-        .args(["plugin", "install", "--provider", "codex", "--json"]);
-    let output = run(install, "install before profile deletion", CASE_TIMEOUT).await;
-    assert_success(&output, "install before profile deletion");
-    std::fs::remove_dir_all(&missing_profile).unwrap();
-    let before = std::fs::read(root.join("codex-trace")).unwrap();
-    let mut uninstall = isolated();
-    uninstall
-        .env("XDG_STATE_HOME", &missing_state)
-        .env("LOCALAPPDATA", &missing_state)
-        .env("CODEX_HOME", &missing_profile)
-        .args(["plugin", "uninstall", "--provider", "codex", "--json"]);
-    let output = run(uninstall, "uninstall missing managed profile", CASE_TIMEOUT).await;
-    assert_status(&output, 3, "uninstall missing managed profile");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("missing"));
-    assert_eq!(std::fs::read(root.join("codex-trace")).unwrap(), before);
-    assert!(missing_state.join("mcp-repl/plugins/codex.json").is_file());
-    assert!(missing_state.join("mcp-repl/plugins/codex").is_dir());
+    // Installing again overwrites edits.
+    std::fs::remove_file(bin.join("claude.broken")).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "edited").unwrap();
+    host_log("claude");
+    let output = run(isolated(&["plugin", "install"]), "reinstall", CASE_TIMEOUT).await;
+    assert_success(&output, "reinstall");
+    assert_ne!(std::fs::read(skill.join("SKILL.md")).unwrap(), b"edited");
+    assert_eq!(
+        host_log("claude"),
+        format!(
+            "{list}plugin marketplace add {}\nplugin install mcp-repl@mcp-repl-bundled\n\
+             plugin update mcp-repl@mcp-repl-bundled\n",
+            package.join("claude").display()
+        )
+    );
+    let status = isolated(&["plugin", "status", "--json"]);
+    let output = run(status, "plugin status", CASE_TIMEOUT).await;
+    assert_success(&output, "plugin status");
+    assert_eq!(
+        json_lines(&output, "plugin status")[0]["hosts"][0],
+        serde_json::json!({
+            "host": "claude", "installed": true, "enabled": true,
+            "version": "0.0.1", "current": false
+        })
+    );
+
+    let uninstall = isolated(&["plugin", "uninstall", "--host", "codex"]);
+    let output = run(uninstall, "uninstall one host", CASE_TIMEOUT).await;
+    assert_success(&output, "uninstall one host");
+    assert!(!package.join("codex").exists());
+    assert!(!bin.join("codex.registered").exists());
+    assert!(!bin.join("codex.installed").exists());
+    assert!(package.join("claude").exists());
+    let output = run(
+        isolated(&["plugin", "status"]),
+        "final status",
+        CASE_TIMEOUT,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("claude: installed 0.0.1, outdated"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("codex: not installed"), "{stdout}");
 }
 
 /// The generators run before anything connects, so they need no server, no
@@ -4227,7 +3958,7 @@ async fn exercise_generators() {
         ".SH DESCRIPTION",
         ".SH OPTIONS",
         ".SH \"REPL BUILT-INS\"",
-        ".SH \"PLUGIN MANAGEMENT\"",
+        ".SH SUBCOMMANDS",
     ] {
         assert!(roff.contains(section), "man page has no {section}");
     }
@@ -6098,7 +5829,7 @@ async fn published_cli_covers_transports_and_protocol_lifecycles() {
         #[cfg(unix)]
         host_input::exercise(&fixture, &temp).await;
         exercise_generators().await;
-        exercise_plugin_manager(&fixture, &temp).await;
+        exercise_plugin_and_skills(&fixture, &temp).await;
         exercise_generated_cli(&fixture, &temp).await;
         exercise_connection_failure_output().await;
         exercise_initialization_timeout(&fixture, &temp).await;
