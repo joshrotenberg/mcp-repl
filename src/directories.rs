@@ -30,6 +30,7 @@ pub(crate) struct Directories {
     home: Option<PathBuf>,
     config: Option<PathBuf>,
     state: Option<PathBuf>,
+    data: Option<PathBuf>,
     roaming: Option<PathBuf>,
 }
 
@@ -61,6 +62,7 @@ impl Directories {
                     platform,
                     home,
                     config: roaming.clone(),
+                    data: state.clone(),
                     state,
                     roaming,
                 }
@@ -71,11 +73,14 @@ impl Directories {
                     .or_else(|| home.as_ref().map(|path| path.join(".config")));
                 let state = get("XDG_STATE_HOME")
                     .or_else(|| home.as_ref().map(|path| path.join(".local").join("state")));
+                let data = get("XDG_DATA_HOME")
+                    .or_else(|| home.as_ref().map(|path| path.join(".local").join("share")));
                 Self {
                     platform,
                     home,
                     config,
                     state,
+                    data,
                     roaming: None,
                 }
             }
@@ -104,6 +109,10 @@ impl Directories {
 
     pub(crate) fn state_home(&self) -> Option<&Path> {
         self.state.as_deref()
+    }
+
+    pub(crate) fn data_home(&self) -> Option<&Path> {
+        self.data.as_deref()
     }
 
     pub(crate) fn legacy_history_file(&self) -> Option<PathBuf> {

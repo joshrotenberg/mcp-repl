@@ -17,8 +17,7 @@ import unittest
 from unittest.mock import patch
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]
-                       / "src/plugin_assets/skills/mcp-repl/scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/skills"))
 import session_driver
 from session_driver import (
     CleanupError, ClientError, Session, SessionError, SessionLost,

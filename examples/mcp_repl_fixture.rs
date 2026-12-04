@@ -6,8 +6,8 @@
 //! arguments it serves stdio. `--http` binds an ephemeral localhost port and
 //! writes the resulting URL to `MCP_REPL_FIXTURE_READY_FILE`.
 
-#[path = "fixtures/plugin_provider.rs"]
-mod plugin_provider;
+#[path = "fixtures/plugin_host.rs"]
+mod plugin_host;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1851,8 +1851,8 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
     if std::env::var_os("MCP_REPL_PLUGIN_FIXTURE").is_some() {
         let executable = std::env::current_exe()?;
         match executable.file_stem().and_then(|stem| stem.to_str()) {
-            Some("claude") => return plugin_provider::run(true),
-            Some("codex") => return plugin_provider::run(false),
+            Some("claude") => return plugin_host::run(true),
+            Some("codex") => return plugin_host::run(false),
             Some("plugin") => assert_eq!(
                 std::env::args().skip(1).collect::<Vec<_>>(),
                 ["--help", "literal argument", "--"]

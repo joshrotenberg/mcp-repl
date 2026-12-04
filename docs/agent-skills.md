@@ -2,49 +2,41 @@
 
 [mcp-repl](../README.md) · [Connecting](connecting.md) · [Commands](commands.md) · [Scripting](scripting.md) · [Debugging](debugging.md) · [Agent skills](agent-skills.md)
 
-mcp-repl embeds a skills-only plugin for Claude Code and Codex. The skill
-teaches an agent to discover tools, inspect their schemas, and call them
-through the `mcp-repl` on its `PATH`, using the MCP connection you authorize.
-The bundle ships in the binary; no source checkout is needed.
+mcp-repl comes with a plugin for Claude Code and Codex. It installs one skill,
+which teaches an agent to find, inspect and call tools through the `mcp-repl`
+on its `PATH`, using the MCP connection you authorize.
 
 ```sh
-mcp-repl plugin --help
-mcp-repl plugin status --json
-mcp-repl plugin install --provider both --dry-run
-mcp-repl plugin install --provider claude
-mcp-repl plugin update --provider codex
-mcp-repl plugin uninstall --provider both
+mcp-repl plugin install     # install, or update after upgrading mcp-repl
+mcp-repl plugin status
+mcp-repl plugin uninstall
 ```
 
-## Commands and output
+- Each command covers every host whose CLI is on `PATH`. Pass
+  `--host claude` or `--host codex` to `install` or `uninstall` for one of them.
+- `--dry-run` shows the files and commands without changing anything.
+- `status --json` prints one JSON object.
+- Restart open sessions to load a new version.
+- The files are in `~/.local/share/mcp-repl/plugin` (or under `XDG_DATA_HOME`,
+  or `%LOCALAPPDATA%` on Windows). `install` overwrites them and `uninstall`
+  deletes them, so do not edit them.
+- The hosts' own `CLAUDE_CONFIG_DIR` and `CODEX_HOME` settings apply. All
+  profiles use the same files, so uninstalling in one profile breaks the plugin
+  in the others. Run `uninstall` there too.
+- `install` also replaces a plugin that mcp-repl 0.5 or earlier installed.
 
-- `install`, `update` and `uninstall` require `--provider claude|codex|both`.
-  `status` defaults to both.
-- `status` and `--dry-run` read mcp-repl's local ownership records and bundle
-  files. They launch no provider and connect to no MCP server, so they report
-  local ownership only. Provider settings, enabled state and registration are
-  checked during a real operation.
-- `--json` emits one report with an outcome per selected provider.
-- Usage and argument errors are clap text diagnostics on stderr with exit 2,
-  including under `--json`.
-- With `both`, each provider is attempted. Any failure makes the process exit
-  nonzero, even if the other provider succeeded.
+## Guides
 
-## Providers
+The installed skill is an overview. It points to guides for larger topics, which
+the binary prints:
 
-- A real change needs the `claude` or `codex` executable on `PATH`.
-- Designed against Claude Code 2.1.331 and Codex CLI 0.171.0. Real provider
-  lifecycle testing has been on macOS. On Linux and Windows, CI covers the
-  provider adapters against deterministic fixtures, not real provider
-  installations.
-- On Windows the provider must be a native `.exe` on `PATH`; npm `.cmd` shims
-  are not launched.
-- The manager registers a local source named `mcp-repl-bundled` with each
-  provider's CLI and operates on user installations.
-- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored.
-- `update` runs Claude Code's update command, or re-adds the Codex plugin.
-  Restart a running provider session to load the refreshed skill.
-- `install` on an already managed plugin keeps its version until `update`.
+```sh
+mcp-repl skills list
+mcp-repl skills show configure
+```
+
+With the `configure` guide, an agent can suggest settings that fit your needs
+and change them once you agree.
 
 ## Skill requirements
 
@@ -55,8 +47,8 @@ mcp-repl plugin uninstall --provider both
   `mcp-repl --version` at startup and refuses an older binary.
 - Host-mediated input (`--host-input-fd`) and `--bearer-fd` are Unix only.
 - [jpx](https://github.com/joshrotenberg/jpx) 0.8.2 or newer is optional.
-  When it is on `PATH`, the skill tells the agent to pipe large results into it and query
-  them by handle instead of reading a saved file. Allow `jpx` in the host's
+  When it is on `PATH`, the `results` guide tells the agent to pipe large results
+  into it and query them by handle instead of reading a saved file. Allow `jpx` in the host's
   shell rules alongside `mcp-repl`.
 
 ## Permissions and trust
@@ -87,56 +79,10 @@ mcp-repl plugin uninstall --provider both
   seven days after its last use, with default file permissions, in
   `JPX_CACHE_DIR`, else `$XDG_CACHE_HOME/jpx`, else `~/.cache/jpx`.
 
-## Plugin manager profiles
-
-The mcp-repl state directory tracks one profile per provider. `install`
-creates a missing profile directory, and each source stays at its registered
-path. To manage Claude profiles that retain caches independently, set a
-separate `XDG_STATE_HOME` (Unix) or `LOCALAPPDATA` (Windows) per profile.
-
-## Safety checks
-
-- Before changing anything, the manager checks for edited files, symlinks and
-  conflicting ownership.
-- It refuses a changed-bundle update of a disabled plugin, because a refresh
-  can change the enabled state.
-- Claude uninstall asks for plugin data to be kept.
-- Providers own their caches. mcp-repl keeps ownership records for verified
-  cache copies a provider leaves behind, and the current cache layout is part
-  of the compatibility checks.
-- The manager lock coordinates mcp-repl processes only. Do not run provider
-  plugin commands or edit managed files concurrently.
-
-## Pending operations
-
-If a provider command fails after a change may have started, `status` and
-`--dry-run` report `pending` and exit nonzero. Inspect the named receipt and
-run the suggested read-only provider listing commands with the same profile.
-
-A pending install may be cleared by removing only the named receipt and
-rerunning `install`, and only when all three hold:
-
-- The receipt belongs to the exact selected profile.
-- Read-only provider listings show that neither the managed marketplace nor
-  its plugin exists.
-- The managed source and cache are both absent.
-
-Every other pending state needs inspection and reconciliation before another
-change.
-
-- A pending install keeps the expected source files in its receipt, including
-  when marketplace registration fails after the source was published. Keep
-  both the source and the receipt for inspection.
-- Keep ownership records for retained caches. Removing their receipt makes
-  those caches foreign to the manager and blocks automatic reinstall. It does
-  not authorize deleting them.
-- Once a provider has removed all orphaned caches, run `uninstall` with the
-  original profile to discard its inactive receipt before selecting another
-  profile.
-
 ## Name collisions
 
-- With an explicit server connection, `plugin` can still be a server tool name.
-- The root command reserves the bare word `plugin`. Select a saved profile with
-  that name as `mcp-repl --server plugin`.
+- With an explicit server connection, `plugin` and `skills` can still be server
+  tool names.
+- The root command reserves the bare words `plugin` and `skills`. Select a saved
+  profile with that name as `mcp-repl --server plugin`.
 - If your stdio server executable is named `plugin`, run `mcp-repl -- plugin …`.

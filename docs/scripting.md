@@ -104,7 +104,7 @@ all builds, including `--no-default-features`, now include generated commands.
 
 ## Result-dependent stdio workflows
 
-The [session driver](../src/plugin_assets/skills/mcp-repl/scripts/session_driver.py)
+The [session driver](../src/skills/session_driver.py)
 ships with the mcp-repl plugin skill. Use a binary that supports piped JSON
 startup for the session driver. The installed helper checks for at least
 the mcp-repl version that bundled it. The source helper checks startup
@@ -269,8 +269,8 @@ In bridge mode, a successful `connect` emits one stdout value such as
 `--host-input-timeout SECONDS` sets the per-question timeout (default 30,
 range 1 to 120). Set the command's `--timeout` high enough to allow for
 the server's work and the expected input rounds. The flag is incompatible
-with explicit `--elicitation` and `--sampling` strategies and with plugin
-management.
+with explicit `--elicitation` and `--sampling` strategies and with the `plugin`
+and `skills` commands.
 
 Protocol v1 uses one UTF-8 JSON object followed by LF, with a 1 MiB limit
 including the delimiter. `session` is an opaque identifier for the current
