@@ -22,6 +22,7 @@ RUN mkdir -p src \
  && cargo build --release --locked \
  && rm -rf src
 
+COPY config.example.toml ./
 COPY src ./src
 COPY examples ./examples
 # cargo skips a rebuild when mtimes look unchanged, and the dummy build just

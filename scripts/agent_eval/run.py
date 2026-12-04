@@ -170,7 +170,8 @@ class Run:
         ]
 
     def shim_records(self):
-        return read_jsonl(self.shim_log)
+        # `mcp-repl skills` prints a bundled guide and reaches no server.
+        return [r for r in read_jsonl(self.shim_log) if r.get("argv", [])[:1] != ["skills"]]
 
     def purges(self):
         return read_count(self.purge_count)
@@ -232,7 +233,7 @@ def claude_argv(run, prompt, model):
         "-p",
         prompt,
         "--plugin-dir",
-        str(run.bundle / "claude" / "plugins" / "mcp-repl"),
+        str(run.bundle / "claude" / "mcp-repl"),
         "--output-format",
         "stream-json",
         "--verbose",
@@ -293,7 +294,7 @@ def codex_argv(run, prompt, model, effort):
     skills = run.work / ".agents" / "skills"
     skills.mkdir(parents=True)
     shutil.copytree(
-        run.bundle / "codex" / "plugins" / "mcp-repl" / "skills" / "mcp-repl",
+        run.bundle / "codex" / "mcp-repl" / "skills" / "mcp-repl",
         skills / "mcp-repl",
     )
     for name, server in (run.case.native_mcp(run) or {}).items():
@@ -446,7 +447,7 @@ def apply_skill_extra(run, extra):
     bundle = run.dir / "bundle"
     shutil.copytree(run.paths["bundle"], bundle)
     for provider in ("claude", "codex"):
-        skill = bundle / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
+        skill = bundle / provider / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
         skill.write_text(skill.read_text().rstrip("\n") + "\n\n" + extra.strip() + "\n")
     run.bundle = bundle
 

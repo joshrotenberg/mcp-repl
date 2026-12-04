@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nu_ansi_term::Style;
 use serde_json::Value;
-use tower_mcp::client::ClientTransport;
+use tower_mcp::client::{ClientTransport, TransportEvent};
 use tower_mcp::error::Result;
+use tower_mcp::protocol::RequestId;
 
 use crate::style::{paint, tag};
 use crate::timing;
@@ -140,6 +141,27 @@ impl Wire {
         let frame = self.record(Direction::Received, raw);
         self.trace_enabled()
             .then(|| render(Direction::Received, &frame))
+    }
+
+    /// The trace line for a cancellation the transport carries out itself,
+    /// when tracing is on. There may be no frame to show: closing a response
+    /// stream sends nothing.
+    fn cancelled(&self, request_id: &RequestId) -> Option<String> {
+        self.trace_enabled().then(|| {
+            let id = serde_json::to_string(request_id).unwrap_or_default();
+            format!(
+                "{} {}",
+                tag(Style::new().dimmed(), "wire"),
+                paint(
+                    Style::new().dimmed(),
+                    &format!(
+                        "+{:.3}s cancelling request {} by closing its HTTP stream",
+                        self.started.elapsed().as_secs_f64(),
+                        sanitize(&id)
+                    )
+                )
+            )
+        })
     }
 
     /// The most recent request and, if it has arrived, its response.
@@ -665,10 +687,16 @@ fn next_auth_scheme(lowered: &[u8], start: usize) -> Option<(usize, &'static str
 /// Wraps any client transport and reports each frame to a [`Wire`].
 ///
 /// Every method delegates, including `supports_session_recovery`: the wrapper
-/// must be invisible to the client's own session handling.
+/// must be invisible to the client's own session handling. The one exception
+/// is `cancel_request` on a message transport (stdio, in-process), where the
+/// wrapper sends `notifications/cancelled` itself so the trace shows it.
+///
+/// HTTP cancels by closing the request's response stream, which only the
+/// inner transport can do, so wrap it with [`http`](Self::http).
 pub struct TracingTransport<T> {
     inner: T,
     wire: &'static Wire,
+    cancels_itself: bool,
 }
 
 impl<T: ClientTransport> TracingTransport<T> {
@@ -676,8 +704,22 @@ impl<T: ClientTransport> TracingTransport<T> {
         Self::with_wire(inner, wire())
     }
 
+    /// Wrap an HTTP transport, leaving cancellation to it. On a legacy
+    /// (`Mcp-Session-Id`) session it also sends `notifications/cancelled`,
+    /// which the trace does not show as a frame.
+    pub fn http(inner: T) -> Self {
+        Self {
+            cancels_itself: true,
+            ..Self::new(inner)
+        }
+    }
+
     pub fn with_wire(inner: T, wire: &'static Wire) -> Self {
-        Self { inner, wire }
+        Self {
+            inner,
+            wire,
+            cancels_itself: false,
+        }
     }
 }
 
@@ -703,6 +745,25 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
         Ok(message)
     }
 
+    // Preserve the transport's typed delivery state for recovery. Use its
+    // frame representation only for the wire trace.
+    async fn recv_event(&mut self) -> Result<Option<TransportEvent>> {
+        let event = self.inner.recv_event().await?;
+        if !crate::host_input::enabled() {
+            let block = match event.as_ref() {
+                Some(TransportEvent::Message(raw)) => self.wire.received(raw),
+                Some(TransportEvent::RequestFailed(failure)) => {
+                    self.wire.received(&failure.to_frame())
+                }
+                _ => None,
+            };
+            if let Some(block) = block {
+                eprintln!("{block}");
+            }
+        }
+        Ok(event)
+    }
+
     fn is_connected(&self) -> bool {
         self.inner.is_connected()
     }
@@ -713,6 +774,27 @@ impl<T: ClientTransport> ClientTransport for TracingTransport<T> {
 
     async fn reset_session(&mut self) {
         self.inner.reset_session().await;
+    }
+
+    async fn end_session(&mut self) {
+        self.inner.end_session().await;
+    }
+
+    async fn cancel_request(&mut self, request_id: &RequestId) -> Result<()> {
+        if self.cancels_itself {
+            if !crate::host_input::enabled()
+                && let Some(line) = self.wire.cancelled(request_id)
+            {
+                eprintln!("{line}");
+            }
+            return self.inner.cancel_request(request_id).await;
+        }
+        let notification = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": request_id },
+        });
+        self.send(&notification.to_string()).await
     }
 
     fn supports_session_recovery(&self) -> bool {
@@ -1118,9 +1200,11 @@ mod tests {
 
     // -- the transport wrapper ------------------------------------------------
 
+    #[derive(Default)]
     struct FakeTransport {
         sent: Vec<String>,
         incoming: Vec<String>,
+        cancelled: Vec<RequestId>,
     }
 
     #[async_trait]
@@ -1146,9 +1230,49 @@ mod tests {
             Ok(())
         }
 
+        async fn cancel_request(&mut self, request_id: &RequestId) -> Result<()> {
+            self.cancelled.push(request_id.clone());
+            Ok(())
+        }
+
         fn supports_session_recovery(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn an_http_transport_cancels_its_own_requests() {
+        let mut transport = TracingTransport::http(FakeTransport::default());
+        transport
+            .cancel_request(&RequestId::Number(7))
+            .await
+            .unwrap();
+        assert_eq!(transport.inner.cancelled, [RequestId::Number(7)]);
+        assert!(
+            transport.inner.sent.is_empty(),
+            "the wrapper adds no notification of its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_transport_cancels_with_a_traceable_notification() {
+        let mut transport = TracingTransport::new(FakeTransport::default());
+        transport
+            .cancel_request(&RequestId::Number(7))
+            .await
+            .unwrap();
+        assert!(transport.inner.cancelled.is_empty());
+        let sent: Value = serde_json::from_str(&transport.inner.sent[0]).unwrap();
+        assert_eq!(sent["method"], "notifications/cancelled");
+        assert_eq!(sent["params"]["requestId"], 7);
+    }
+
+    #[test]
+    fn a_delegated_cancellation_is_traced_only_when_tracing() {
+        let id = RequestId::Number(7);
+        assert!(Wire::new(false).cancelled(&id).is_none());
+        let line = Wire::new(true).cancelled(&id).unwrap();
+        assert!(line.contains("cancelling request 7"), "{line}");
     }
 
     #[tokio::test]
@@ -1157,8 +1281,8 @@ mod tests {
         let wire: &'static Wire = Box::leak(Box::new(Wire::new(false)));
         let mut transport = TracingTransport::with_wire(
             FakeTransport {
-                sent: Vec::new(),
                 incoming: vec![response(1)],
+                ..FakeTransport::default()
             },
             wire,
         );

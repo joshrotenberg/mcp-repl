@@ -165,7 +165,7 @@ for exit statuses, tasks, `wait`, schema contracts and the
 | Aliases and defaults | `alias`, plus `bind key=value` for per-connection parameter defaults. |
 | Debugging | `wire on` traces redacted JSON-RPC frames, `last` reprints the previous exchange, and `bench` times calls. |
 | Tool policy | `allow_tools` and `deny_tools` in a profile, or `--allow-tool` and `--deny-tool`, matched on exact raw names. Refused calls are never sent. This is a client-side control, not a sandbox. |
-| Agent skills | `mcp-repl plugin install --provider claude\|codex\|both` installs a bundled Claude Code or Codex skill. See [Agent skills](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/agent-skills.md). |
+| Agent skills | `mcp-repl plugin install` installs a skill in Claude Code and Codex, and `mcp-repl skills list` lists its guides. See [Agent skills](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/agent-skills.md). |
 
 `--demo` includes tools that exercise elicitation (`sign_in`) and sampling
 (`summarize`).
@@ -224,7 +224,7 @@ talks to an existing server.
 | [Commands](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/commands.md) | built-ins, completion, aliases, capture, subscriptions, elicitation, rendering |
 | [Scripting](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/scripting.md) | `-e`, NDJSON, exit statuses, generated commands, host input, schema contracts |
 | [Debugging](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/debugging.md) | wire tracing, `last`, `bench` |
-| [Agent skills](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/agent-skills.md) | bundled Claude Code and Codex plugin management |
+| [Agent skills](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/agent-skills.md) | the Claude Code and Codex plugin, and its guides |
 | [Releases](https://github.com/joshrotenberg/mcp-repl/blob/main/docs/releases.md) | release pipeline and artifact verification |
 
 ## Related clients

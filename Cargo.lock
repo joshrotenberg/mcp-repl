@@ -1460,7 +1460,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-repl"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1723,9 +1723,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -2578,7 +2578,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -2798,9 +2798,9 @@ checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
 
 [[package]]
 name = "tower-mcp"
-version = "0.30.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f69028843bb55e65e6ecfed16cbbd945dd895bdf7ece91de5fc2acb0fd17b558"
+checksum = "6e49dd772c0971590f5b49189478a9a0958b003f30d01f98b8a5a1f57b0adbdb"
 dependencies = [
  "async-trait",
  "axum",
@@ -2833,9 +2833,9 @@ dependencies = [
 
 [[package]]
 name = "tower-mcp-types"
-version = "0.30.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b3c3b4c719f925d0748b37913871ac233ff656f0a8f1991fc55e760b436fbc3"
+checksum = "2ac57afbca641f65235458eda8e5be55312a120ad15eacd05f2053ff80d099ea"
 dependencies = [
  "base64 0.23.1",
  "indexmap",

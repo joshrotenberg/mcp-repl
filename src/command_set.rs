@@ -382,12 +382,12 @@ mod tests {
         crate::establish_connection(&client, crate::ProtocolMode::Stable)
             .await
             .unwrap();
-        let session = crate::Session::new(client, None);
         let previous = std::time::UNIX_EPOCH;
-        let surface = std::sync::RwLock::new(Surface {
+        let surface = std::sync::Arc::new(std::sync::RwLock::new(Surface {
             fetched_at: Some(previous),
             ..Surface::default()
-        });
+        }));
+        let session = crate::Session::new(client, None, surface.clone(), Default::default()).await;
 
         crate::refresh_surface(&session, &surface).await;
 

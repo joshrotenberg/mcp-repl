@@ -83,6 +83,7 @@ mod schema_contract;
 mod secure_file;
 mod server_stderr;
 mod session;
+mod skills;
 mod style;
 mod subscribe;
 mod surface_subscription;
@@ -126,8 +127,10 @@ use elicit::ReplClientHandler;
 use exit_status::ExitStatus;
 use jobs::Jobs;
 use output::AsyncOutput;
-use session::{Connector, ConnectorMode, Session, is_not_initialized, is_session_lost};
+use session::{Connector, Session, is_not_initialized, should_rebuild, should_rebuild_for_read};
 use style::{json_pretty, paint, tag, task_status_style};
+use subscribe::SubscriptionClient;
+use tower_mcp::error::Delivery;
 use untrusted::sanitize;
 use wire::{TracingTransport, wire};
 
@@ -189,7 +192,8 @@ EXAMPLES:
   mcp-repl -- ./my-server --stdio        spawn a stdio server
   mcp-repl .mcp.json:local               an entry from a client config
   mcp-repl --server prod                 a saved profile
-  mcp-repl plugin status                 inspect bundled plugin ownership
+  mcp-repl plugin install                install the skill in Claude Code and Codex
+  mcp-repl skills list                   guides for using mcp-repl
 
   mcp-repl --demo -e 'echo message=hi'   run REPL command syntax and exit
   mcp-repl --demo --json -e tools | jq   NDJSON for scripts
@@ -769,15 +773,10 @@ fn modern_era_retry_hint(rpc: &tower_mcp::error::JsonRpcError) -> Option<String>
 
 /// What a server's failure should look like to the operator.
 ///
-/// The framework's `Display` for a JSON-RPC error is `{0:?}`, so the struct
-/// arrives as Rust debug output: `JsonRpcError { code: -32601, message:
-/// "Method not found", data: None }`. That is the single most common failure
-/// a client shows, since it is every rejection a server sends, and the parts
-/// worth reading are buried in syntax that means nothing to a person.
-///
-/// Rendered here rather than upstream because this is a presentation choice:
-/// a library is right to keep the whole value, and only the thing with a
-/// terminal knows what belongs on it.
+/// A JSON-RPC error is the common shape of a server rejection. tower-mcp's
+/// Display includes the message, code, and structured details. The REPL also
+/// unwraps relayed messages, sanitizes terminal output, and adds hints that
+/// depend on CLI options. Those presentation decisions belong at the terminal.
 fn describe_mcp_error(error: &tower_mcp::Error) -> String {
     if let tower_mcp::Error::ToolCallDenied { name, reason } = error {
         // The name and the reason (which names profiles) are escaped so a
@@ -808,21 +807,24 @@ fn describe_mcp_error(error: &tower_mcp::Error) -> String {
         sanitize(&unwrap_nested(&rpc.message)),
         rpc.code
     );
-    // `data` is free-form and server-authored. Worth showing, since it is
-    // where a server puts the detail that makes a rejection actionable, but
-    // only when it says something a person can read.
+    // Delivery metadata belongs to the retry and exit policies. Strip it
+    // from the copy rendered for the terminal.
+    let mut rpc = rpc.clone();
+    rpc.strip_delivery();
+    // The remaining `data` can contain server-authored details or transport
+    // diagnostics. Show them when they give the operator something actionable.
     if let Some(data) = &rpc.data {
         let detail = match data {
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        if !detail.is_empty() && detail != "null" {
+        if !detail.is_empty() && detail != "null" && detail != "{}" {
             described.push_str(&format!(": {}", sanitize(&detail)));
         }
     }
     // The server named a way forward; printing its error without the
     // instruction wastes the one thing it went out of its way to send.
-    if let Some(hint) = modern_era_retry_hint(rpc) {
+    if let Some(hint) = modern_era_retry_hint(&rpc) {
         described.push_str(&format!("\n  hint: {hint}"));
     }
     described
@@ -1496,7 +1498,6 @@ async fn get_task(client: &McpClient, id: &str) -> tower_mcp::Result<TaskObject>
 /// questions expire no later than that deadline.
 async fn wait_for_one(
     session: &Session,
-    surface: &RwLock<Surface>,
     jobs: &Jobs,
     id: &str,
     limit: Option<Duration>,
@@ -1511,7 +1512,7 @@ async fn wait_for_one(
         if host_input::enabled() {
             host_input::wait_task(&session.client(), jobs, id, deadline).await
         } else {
-            wait_with_reconnect(session, surface, id, &recovering).await
+            wait_with_reconnect(session, id, &recovering).await
         }
     };
     let result = match (deadline, limit) {
@@ -1539,19 +1540,18 @@ async fn wait_for_one(
 /// between interrupts a reconnect, not a healthy wait.
 async fn wait_with_reconnect(
     session: &Session,
-    surface: &RwLock<Surface>,
     id: &str,
     recovering: &AtomicBool,
 ) -> tower_mcp::Result<TaskObject> {
     let (client, seen, target) = session.client_snapshot().expect("connected above");
     let can_resume = session.can_reconnect() && uses_final_tasks(&client).await;
     let error = match client.task_wait(id).await {
-        Err(error) if can_resume && is_session_lost(&error) => error,
+        Err(error) if can_resume && should_rebuild_for_read(&error) => error,
         result => return result,
     };
     drop(client);
     recovering.store(true, Ordering::SeqCst);
-    let reconnected = reconnect_for_command(session, surface, seen).await;
+    let reconnected = reconnect_for_command(session, seen).await;
     recovering.store(false, Ordering::SeqCst);
     if reconnected.is_err() {
         return Err(error);
@@ -1606,7 +1606,6 @@ fn note_settled_task(task: &TaskObject) {
 /// `--timeout` applies per task, matching what it means for `wait <task>`.
 async fn wait_for_all(
     session: &Session,
-    surface: &RwLock<Surface>,
     jobs: &Arc<Jobs>,
     limit: Option<Duration>,
     started: std::time::Instant,
@@ -1624,7 +1623,7 @@ async fn wait_for_all(
     let outcomes_in_array = host_input::enabled() && json_output();
     let mut settled = Vec::new();
     for id in &ids {
-        match wait_for_one(session, surface, jobs, id, limit).await {
+        match wait_for_one(session, jobs, id, limit).await {
             Ok(task) => {
                 jobs.sync(id, task.status, task.status_message.clone());
                 note_settled_task(&task);
@@ -1850,17 +1849,31 @@ async fn connection_info(client: &McpClient) -> Option<ConnectionInfo> {
     Some(ConnectionInfo::from_discovery(discovery, protocol_version))
 }
 
-/// Perform the handshake, retrying once when the failed request was never sent.
+/// Whether a failed handshake request may be repeated.
 ///
-/// `with_reconnect` covers commands, not connection setup, so a connection
-/// dropped partway through the handshake was reported as the server being
-/// unreachable. The observed failure is exactly this: `initialize` succeeds
-/// and `notifications/initialized` dies on a socket that closed underneath
-/// it.
+/// The handshake (`initialize`, `notifications/initialized`, or the final
+/// protocol's discovery) changes nothing on the server that a second attempt
+/// would duplicate, so a request that may have arrived (`Unknown`) is as safe
+/// to repeat as one that never went out (`NotSent`). A request the server
+/// answered (`Rejected`) is not: the answer would be the same.
+fn handshake_retryable(error: &tower_mcp::Error) -> bool {
+    matches!(
+        error.delivery(),
+        Some(Delivery::NotSent | Delivery::Unknown)
+    )
+}
+
+/// Perform the handshake, retrying once when the failed request was never
+/// answered.
 ///
-/// One retry rather than a loop: if the second attempt also cannot send, the
-/// server is unreachable and saying so promptly beats retrying on a schedule
-/// nobody asked for.
+/// `with_reconnect` covers commands. Connection setup also needs a recovery
+/// path: a peer or a load balancer can close a pooled keep-alive socket
+/// between `initialize` and `notifications/initialized`, or after reading the
+/// first request. tower-mcp reports the second case as `Unknown`, which
+/// [`handshake_retryable`] accepts because the handshake is safe to repeat.
+///
+/// A single retry keeps startup bounded. If the second attempt also cannot
+/// send, report the first error promptly.
 async fn establish_connection_retrying(
     client: &McpClient,
     protocol: ProtocolMode,
@@ -1869,7 +1882,7 @@ async fn establish_connection_retrying(
         Ok(info) => return Ok(info),
         Err(e) => e,
     };
-    if !session::is_reconnectable_http_error(&first) {
+    if !handshake_retryable(&first) {
         return Err(first);
     }
     // The first error is the one worth reporting if this also fails: it says
@@ -1880,15 +1893,17 @@ async fn establish_connection_retrying(
 }
 
 /// Complete an initial handshake, rebuilding one HTTP client when its first
-/// request could not be sent.
+/// request went unanswered.
 ///
-/// The ordinary handshake retry handles a keep-alive connection that dies
-/// between `initialize` and `notifications/initialized`. If the very first
-/// request dies, that client never acquires a live transport and cannot retry
-/// itself. Only HTTP targets with reconnection enabled have a connector, so
-/// this cannot reauthorize an import, rerun OAuth setup, or respawn a stdio
-/// child. The connector also skips live-session state restoration here: an
-/// interactive `connect` may still be testing a replacement server.
+/// If the handshake failed without an answer and retrying on the same client
+/// fails, a new transport gives the handshake a fresh connection. Only HTTP
+/// targets with reconnection enabled have a connector. The connector reuses
+/// resolved settings after import approval and OAuth setup, and the stdio
+/// child is spawned only on the separate stdio path.
+///
+/// Initial recovery leaves subscriptions alone: an interactive `connect`
+/// may still be testing a replacement server. A live-session reconnect
+/// restores them in the target's before-publish hook.
 async fn establish_initial_connection(
     client: McpClient,
     connector: Option<&Connector>,
@@ -1902,15 +1917,13 @@ async fn establish_initial_connection(
         Ok(info) => return Ok((client, info)),
         Err(error) => error,
     };
-    let Some(connector) = connector.filter(|_| session::is_unsent_request_error(&first)) else {
+    let Some(connector) = connector.filter(|_| handshake_retryable(&first)) else {
         // tower-mcp kills a stdio child when its transport is dropped, so a
         // failed handshake has to close the client for an orderly shutdown.
         let _ = client.shutdown().await;
         return Err(first);
     };
-    connector(ConnectorMode::InitialRecovery)
-        .await
-        .map_err(|_| first)
+    connector().await.map_err(|_| first)
 }
 
 async fn establish_connection(
@@ -2466,27 +2479,72 @@ fn plural(count: usize, noun: &str) -> String {
     }
 }
 
-/// Run one request, and if it fails because the server lost the session,
-/// rebuild the connection and run it exactly once more.
+/// Run one request and rebuild the connection if the failure indicates a
+/// lost session or an edge error from a restarting server. Retry once if
+/// the failed request was never sent or was rejected.
 ///
 /// The retry is deliberately bounded to a single attempt: a server that is
 /// down stays down, and a loop here would turn one dead command into a long
-/// unresponsive prompt. On the second failure the original error surfaces
-/// with a hint, which is what the user would have seen without reconnection.
+/// unresponsive prompt. A failed rebuild returns the original error. A
+/// second request failure returns that attempt's error, with a hint if it
+/// also indicates the connection needs rebuilding.
 ///
-/// `op` runs against whichever client is current, so it takes the client as
-/// an argument rather than closing over one: the second call must use the
-/// client the reconnect installed, not the dead one.
-async fn with_reconnect<T, F, Fut>(
+/// `op` takes the current client as an argument so a retry uses the client
+/// published by the rebuild.
+async fn with_reconnect<T, F, Fut>(session: &Session, op: F) -> Result<T, tower_mcp::Error>
+where
+    F: Fn(Arc<McpClient>) -> Fut,
+    Fut: Future<Output = Result<T, tower_mcp::Error>>,
+{
+    with_reconnect_as(session, Repeat::Unsafe, op).await
+}
+
+/// [`with_reconnect`] for a request that is safe to repeat, such as
+/// `resources/read` or `prompts/get`: a connection dropped in transit also
+/// rebuilds, and the request is resent even when it may have arrived.
+async fn with_reconnect_read<T, F, Fut>(session: &Session, op: F) -> Result<T, tower_mcp::Error>
+where
+    F: Fn(Arc<McpClient>) -> Fut,
+    Fut: Future<Output = Result<T, tower_mcp::Error>>,
+{
+    with_reconnect_as(session, Repeat::Safe, op).await
+}
+
+/// Whether a command may run twice without harm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// A read: repeating it cannot change anything on the server.
+    Safe,
+    /// Anything else, a tool call above all: resend only when the server
+    /// cannot have acted on the first attempt.
+    Unsafe,
+}
+
+/// Whether a failed request may be resent on the rebuilt connection.
+///
+/// `NotSent` never reached the server, and `Rejected` here is the server or
+/// an edge refusing it (session loss, 503). `SessionExpired` carries no
+/// delivery record but is the server refusing a session it no longer knows,
+/// which tower-mcp's own recovery also treats as safe to resend. Anything
+/// else may have run, so only a [`Repeat::Safe`] request is resent.
+fn resend_after_rebuild(error: &tower_mcp::Error, repeat: Repeat) -> bool {
+    match error.delivery() {
+        Some(Delivery::NotSent | Delivery::Rejected) => true,
+        None if matches!(error, tower_mcp::Error::SessionExpired) => true,
+        _ => repeat == Repeat::Safe,
+    }
+}
+
+async fn with_reconnect_as<T, F, Fut>(
     session: &Session,
-    surface: &Arc<RwLock<Surface>>,
+    repeat: Repeat,
     op: F,
 ) -> Result<T, tower_mcp::Error>
 where
     F: Fn(Arc<McpClient>) -> Fut,
     Fut: Future<Output = Result<T, tower_mcp::Error>>,
 {
-    let (client, seen, _) = session.client_snapshot().expect("connected above");
+    let (client, seen, target) = session.client_snapshot().expect("connected above");
     // Each attempt gets its own deadline: the retry only happens after a
     // reconnect, so it is a fresh request rather than a continuation.
     // `answer_aware` withholds the server's error text when the host answered
@@ -2499,15 +2557,33 @@ where
         Ok(value) => return Ok(value),
         Err(e) => e,
     };
-    if !session.can_reconnect() || !is_session_lost(&err) {
+    let rebuild = match repeat {
+        Repeat::Safe => should_rebuild_for_read(&err),
+        Repeat::Unsafe => should_rebuild(&err),
+    };
+    if !session.can_reconnect() || !rebuild {
         return Err(err);
     }
-    if reconnect_for_command(session, surface, seen).await.is_err() {
+    if reconnect_for_command(session, seen).await.is_err() {
         return Err(err);
     }
-    let retried = with_deadline(host_input::answer_aware(op(session.client()))).await;
+    // Unknown or missing delivery information means the server may already
+    // have run the command. The rebuilt connection is ready for later commands.
+    if !resend_after_rebuild(&err, repeat) {
+        eprintln!("the request may have reached the server and was not resent");
+        return Err(err);
+    }
+    let Some((client, _, current_target)) = session.client_snapshot() else {
+        return Err(err);
+    };
+    // An explicit switch can also advance the generation. Only retry on the
+    // target the operator originally addressed.
+    if current_target != target {
+        return Err(err);
+    }
+    let retried = with_deadline(host_input::answer_aware(op(client))).await;
     if let Err(e) = &retried
-        && is_session_lost(e)
+        && should_rebuild(e)
     {
         eprintln!(
             "still no session after reconnecting. The server is likely down or \
@@ -2518,12 +2594,8 @@ where
     retried
 }
 
-async fn reconnect_for_command(
-    session: &Session,
-    surface: &RwLock<Surface>,
-    seen: u64,
-) -> Result<(), ()> {
-    if let Err(error) = session.reconnect(seen, surface).await {
+async fn reconnect_for_command(session: &Session, seen: u64) -> Result<(), ()> {
+    if let Err(error) = session.reconnect(seen).await {
         eprintln!("reconnect failed: {error}");
         return Err(());
     }
@@ -2708,7 +2780,7 @@ async fn refresh_surface(session: &Session, surface: &RwLock<Surface>) {
     let (fresh, not_initialized) = fetch_surface_once(&client).await;
     if not_initialized
         && session.can_reconnect()
-        && reconnect_for_command(session, surface, seen).await.is_ok()
+        && reconnect_for_command(session, seen).await.is_ok()
     {
         return;
     }
@@ -3591,6 +3663,7 @@ fn notification_handler(
     refresh: RefreshSignal,
     output: AsyncOutput,
     jobs: Arc<Jobs>,
+    subscriptions: SubscriptionClient,
 ) -> NotificationHandler {
     let t = refresh.clone();
     let r = refresh.clone();
@@ -3626,7 +3699,7 @@ fn notification_handler(
         .on_resource_updated({
             let output = output.clone();
             move |uri| {
-                let known = if subscribe::contains(&uri) {
+                let known = if subscriptions.contains(&uri) {
                     String::new()
                 } else {
                     format!(" {}", paint(Style::new().dimmed(), "(not subscribed here)"))
@@ -3737,7 +3810,7 @@ fn watch_task(
             }
             // A command can reconnect a closed client. Keep the watcher
             // dormant until then so it can poll on the replacement.
-            if probe || !is_session_lost(&error) || !session.can_reconnect() {
+            if probe || !should_rebuild_for_read(&error) || !session.can_reconnect() {
                 return;
             }
             tracing::debug!(?task_id, "background task watcher waiting for reconnect");
@@ -3855,20 +3928,20 @@ fn http_transport(
     url: String,
     config: HttpClientConfig,
     oauth: Option<OAuthRuntime>,
-) -> HttpClientTransport {
+) -> TracingTransport<HttpClientTransport> {
     let transport = HttpClientTransport::with_config(url, config);
     let transport = if host_input::enabled() {
         transport.disable_session_recovery()
     } else {
         transport
     };
-    match oauth {
+    TracingTransport::http(match oauth {
         Some(oauth) => transport.with_scope_aware_token_provider(
             oauth.flow,
             OAuthScopeEscalationConfig::new(oauth.scopes).max_attempts(2),
         ),
         None => transport,
-    }
+    })
 }
 
 fn http_connector(
@@ -3881,7 +3954,7 @@ fn http_connector(
     // with the same tool policy it replaces.
     policy: Option<Arc<tool_policy::ToolPolicy>>,
 ) -> Connector {
-    Arc::new(move |mode| {
+    Arc::new(move || {
         let (url, config, oauth, handler, policy) = (
             url.clone(),
             config.clone(),
@@ -3892,19 +3965,15 @@ fn http_connector(
         Box::pin(async move {
             let client = client_builder(protocol, policy.as_ref())
                 .map_err(|error| tower_mcp::Error::Transport(error.to_string()))?
-                .connect(
-                    TracingTransport::new(http_transport(url, config, oauth)),
-                    handler,
-                )
+                .connect(http_transport(url, config, oauth), handler)
                 .await?;
             let info = establish_connection_retrying(&client, protocol).await?;
-            if mode == ConnectorMode::Reconnect {
-                restore_resource_subscriptions(&client).await?;
-            }
             Ok((client, info))
         })
     })
 }
+
+type HandlerFactory = Arc<dyn Fn(SubscriptionClient) -> ReplClientHandler + Send + Sync>;
 
 /// Everything an interactive `connect` needs after startup has handed
 /// control to the command loop. CLI auth flags remain defaults for later HTTP
@@ -3913,7 +3982,7 @@ struct ConnectRuntime {
     profiles: Arc<config::Config>,
     config_file: Option<std::path::PathBuf>,
     protocol: ProtocolMode,
-    make_handler: Arc<dyn Fn() -> ReplClientHandler + Send + Sync>,
+    make_handler: HandlerFactory,
     async_output: AsyncOutput,
     server_label: elicit::ServerLabel,
     piped_prompts: elicit::PipedPrompts,
@@ -3935,6 +4004,7 @@ struct ConnectedTarget {
     info: ConnectionInfo,
     host: Option<host_input::Connection>,
     surface: Surface,
+    subscriptions: SubscriptionClient,
     profile_name: Option<String>,
     profile_aliases: std::collections::BTreeMap<String, String>,
     source_label: Option<String>,
@@ -4077,11 +4147,17 @@ impl ConnectRuntime {
         let policy =
             resolve_tool_policy(profile, &self.tool_flags).map_err(ConnectFailure::usage)?;
 
+        let subscriptions = SubscriptionClient::default();
+        let make_handler = {
+            let factory = self.make_handler.clone();
+            let subscriptions = subscriptions.clone();
+            Arc::new(move || factory(subscriptions.clone()))
+        };
         let mut connector = None;
         let requested_protocol = self.protocol;
         let (client, info, host) = if demo {
             let connect_transport = {
-                let make_handler = self.make_handler.clone();
+                let make_handler = make_handler.clone();
                 let policy = policy.clone();
                 move |protocol: ProtocolMode, host| {
                     let make_handler = make_handler.clone();
@@ -4163,7 +4239,7 @@ impl ConnectRuntime {
                                 url.clone(),
                                 http_config.clone(),
                                 oauth.clone(),
-                                self.make_handler.clone(),
+                                make_handler.clone(),
                                 requested_protocol,
                                 policy.clone(),
                             )
@@ -4172,7 +4248,7 @@ impl ConnectRuntime {
                         let url = url.clone();
                         let http_config = http_config.clone();
                         let oauth = oauth.clone();
-                        let make_handler = self.make_handler.clone();
+                        let make_handler = make_handler.clone();
                         let policy = policy.clone();
                         move |protocol: ProtocolMode, host| {
                             let url = url.clone();
@@ -4186,11 +4262,7 @@ impl ConnectRuntime {
                                         tower_mcp::Error::Transport(error.to_string())
                                     })?
                                     .connect(
-                                        TracingTransport::new(http_transport(
-                                            url,
-                                            http_config,
-                                            oauth,
-                                        )),
+                                        http_transport(url, http_config, oauth),
                                         make_handler().with_host(host),
                                     )
                                     .await
@@ -4214,7 +4286,7 @@ impl ConnectRuntime {
                                 url.clone(),
                                 http_config.clone(),
                                 oauth.clone(),
-                                self.make_handler.clone(),
+                                make_handler.clone(),
                                 resolved,
                                 policy.clone(),
                             )
@@ -4261,7 +4333,7 @@ impl ConnectRuntime {
                         let env = env.clone();
                         let cwd = cwd.clone();
                         let async_output = self.async_output.clone();
-                        let make_handler = self.make_handler.clone();
+                        let make_handler = make_handler.clone();
                         let policy = policy.clone();
                         move |protocol: ProtocolMode, host| {
                             let command = command.clone();
@@ -4328,6 +4400,7 @@ impl ConnectRuntime {
             info,
             host,
             surface,
+            subscriptions,
             profile_name,
             profile_aliases,
             source_label,
@@ -4505,34 +4578,6 @@ impl ConnectRuntime {
 
 fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
-}
-
-/// Re-establish the resource subscriptions that belonged to the dead HTTP
-/// session before publishing its replacement. A second connection loss
-/// aborts the reconnect; a server that rejects one URI merely loses that
-/// stale local entry, so unrelated commands can still recover.
-async fn restore_resource_subscriptions(client: &McpClient) -> Result<(), tower_mcp::Error> {
-    let report = subscribe::replay(
-        subscribe::list(),
-        |uri| async move { client.subscribe_resource(&uri).await },
-        is_session_lost,
-    )
-    .await?;
-    if report.restored > 0 {
-        tracing::debug!(
-            count = report.restored,
-            "restored resource subscriptions after reconnect"
-        );
-    }
-    for (uri, error) in report.failed {
-        subscribe::remove(&uri);
-        eprintln!(
-            "warning: resource subscription {} was not restored after reconnect: {}",
-            sanitize(&uri),
-            sanitize(&error)
-        );
-    }
-    Ok(())
 }
 
 /// Load the profile config, exiting with a usage status on a bad file. A
@@ -4745,62 +4790,67 @@ fn program_name() -> String {
         .to_string()
 }
 
-/// Advertise offline commands separately from the raw stdio parser.
+// The commands that need no server. They are kept apart from the raw stdio parser.
+// A doc comment here would replace the description in the root help.
+#[derive(clap::Subcommand)]
+enum OfflineCommand {
+    /// Install the mcp-repl skill in Claude Code and Codex
+    #[command(subcommand)]
+    Plugin(plugin::PluginCommand),
+    /// Read the guides for using mcp-repl
+    #[command(subcommand)]
+    Skills(skills::SkillsCommand),
+}
+
 fn root_command() -> clap::Command {
-    <Args as clap::CommandFactory>::command()
-        .disable_help_subcommand(true)
-        .subcommand_precedence_over_arg(true)
-        .subcommand(plugin::command())
+    use clap::Subcommand;
+    OfflineCommand::augment_subcommands(
+        <Args as clap::CommandFactory>::command()
+            .disable_help_subcommand(true)
+            .subcommand_precedence_over_arg(true),
+    )
+    .subcommand_required(false)
+    .arg_required_else_help(false)
 }
 
-fn plugin_candidate(args: &Args) -> bool {
-    args.command.first().is_some_and(|word| word == "plugin")
-        && !args.demo
-        && args.http.is_none()
-        && args.server.is_none()
-        && args.exec.is_empty()
-        && !args.list_servers
-        && !args.scan
-        && args.completions.is_none()
-        && !args.man
-}
-
-fn plugin_matches(
+fn offline_command(
     argv: &[std::ffi::OsString],
     args: &Args,
-) -> Result<Option<clap::ArgMatches>, clap::Error> {
-    if !plugin_candidate(args) {
+) -> Result<Option<OfflineCommand>, clap::Error> {
+    let candidate = args
+        .command
+        .first()
+        .is_some_and(|word| ["plugin", "skills"].contains(&word.as_str()));
+    if !candidate
+        || args.demo
+        || args.http.is_some()
+        || args.server.is_some()
+        || !args.exec.is_empty()
+        || args.list_servers
+        || args.scan
+        || args.completions.is_some()
+        || args.man
+    {
         return Ok(None);
     }
     // A positional after the root `--` stays positional in both parsers.
     let matches = root_command().try_get_matches_from(argv)?;
-    if matches.subcommand_name() != Some("plugin") {
+    let Some(name) = matches.subcommand_name() else {
         return Ok(None);
-    }
+    };
     let root = root_command();
-    if args.host_input_fd.is_some() {
-        // Reject before plugin management can launch a provider process with
-        // an inherited descriptor we have not claimed.
-        return Err(clap::Error::raw(
-            clap::error::ErrorKind::ArgumentConflict,
-            "--host-input-fd is not applicable to plugin management",
-        )
-        .with_cmd(&root));
-    }
     for arg in root.get_arguments() {
-        let id = arg.get_id();
-        if id != "json"
-            && matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
-        {
-            let option = arg.get_long().unwrap_or(id.as_str());
+        let id = arg.get_id().as_str();
+        if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+            let option = arg.get_long().unwrap_or(id);
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                format!("--{option} is not applicable to plugin management"),
+                format!("--{option} cannot be used before `{name}`\n"),
             )
             .with_cmd(&root));
         }
     }
-    Ok(Some(matches))
+    <OfflineCommand as clap::FromArgMatches>::from_arg_matches(&matches).map(Some)
 }
 
 /// `--completions <shell>`: a completion script on stdout.
@@ -4825,17 +4875,6 @@ fn render_man_page() -> Result<Vec<u8>, String> {
         .map_err(|error| format!("could not render the man page: {error}"))?;
 
     use std::io::Write;
-    writeln!(page, ".SH \"PLUGIN MANAGEMENT\"").map_err(|error| error.to_string())?;
-    writeln!(
-        page,
-        "mcp-repl plugin <install|update|uninstall|status> [\\-\\-provider <claude|codex|both>] [\\-\\-json] [\\-\\-dry\\-run]"
-    )
-    .map_err(|error| error.to_string())?;
-    writeln!(
-        page,
-        "Install, update, and uninstall require an explicit provider. Status and dry run inspect local ownership without contacting a provider or MCP server."
-    )
-    .map_err(|error| error.to_string())?;
     writeln!(page, ".SH \"REPL BUILT-INS\"").map_err(|error| error.to_string())?;
     writeln!(
         page,
@@ -5139,44 +5178,34 @@ fn resolve_import(args: &Args) -> Option<import_config::ImportedConnection> {
     )
 }
 
-/// Whether a program name could be executed, so a missing one can be reported
+/// The file a program name would run, so a missing one can be reported
 /// as itself rather than as a transport failure.
 ///
 /// Existence rather than executability: a file that is present but not
 /// executable fails later with its own accurate message, while an absent one
 /// is the case that currently surfaces as `No such file or directory` with no
 /// mention of what was being run.
-fn program_is_runnable(program: &str) -> bool {
+fn find_program(program: &str) -> Option<std::path::PathBuf> {
     if program.contains('/') || program.contains('\\') {
-        return std::path::Path::new(program).is_file();
+        return Some(std::path::PathBuf::from(program)).filter(|path| path.is_file());
     }
-    #[cfg(windows)]
-    let executable_extensions = std::env::var_os("PATHEXT")
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
-        .to_string_lossy()
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(program);
-                #[cfg(windows)]
-                {
-                    candidate.is_file()
-                        || (candidate.extension().is_none()
-                            && executable_extensions.iter().any(|extension| {
-                                let mut candidate = candidate.clone().into_os_string();
-                                candidate.push(extension);
-                                std::path::Path::new(&candidate).is_file()
-                            }))
-                }
-                #[cfg(not(windows))]
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
+    let mut names = vec![program.to_owned()];
+    // Windows runs `name.exe` or `name.cmd`, and npm puts a shell script called
+    // `name` beside them.
+    if cfg!(windows) && std::path::Path::new(program).extension().is_none() {
+        let extensions =
+            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        let extensions = extensions
+            .split(';')
+            .filter(|extension| !extension.is_empty());
+        names.splice(
+            0..0,
+            extensions.map(|extension| format!("{program}{extension}")),
+        );
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| path.is_file())
 }
 
 /// The flag a bare word was probably meant to be, for `mcp-repl demo`.
@@ -5295,13 +5324,14 @@ pub fn run_cli() {
         }
         error.exit()
     });
-    if let Some(matches) = plugin_matches(&argv, &args).unwrap_or_else(|error| error.exit()) {
-        let plugin = matches.subcommand_matches("plugin").expect("plugin route");
-        let status = plugin::run(plugin, args.json);
-        if status != ExitStatus::Success {
+    match offline_command(&argv, &args).unwrap_or_else(|error| error.exit()) {
+        Some(OfflineCommand::Plugin(command)) => {
+            let status = plugin::run(command)
+                .unwrap_or_else(|error| exit_with_error(ExitStatus::Usage, &error.to_string()));
             std::process::exit(status.code());
         }
-        return;
+        Some(OfflineCommand::Skills(command)) => return skills::run(command),
+        None => {}
     }
     if args.host_input_fd.is_none() {
         init_tracing(&args);
@@ -5553,16 +5583,21 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
 
     // A reconnect needs a fresh handler for the new client, so build handlers
     // through a factory rather than once.
-    let make_handler: Arc<dyn Fn() -> ReplClientHandler + Send + Sync> = {
+    let handler_factory: HandlerFactory = {
         let refresh_tx = refresh_tx.clone();
         let at_prompt = at_prompt.clone();
         let async_output = async_output.clone();
         let jobs = jobs.clone();
         let server_label = server_label.clone();
         let piped_prompts = piped_prompts.clone();
-        Arc::new(move || {
+        Arc::new(move |subscriptions| {
             ReplClientHandler::new(
-                notification_handler(refresh_tx.clone(), async_output.clone(), jobs.clone()),
+                notification_handler(
+                    refresh_tx.clone(),
+                    async_output.clone(),
+                    jobs.clone(),
+                    subscriptions,
+                ),
                 at_prompt.clone(),
                 server_label.clone(),
                 async_output.clone(),
@@ -5574,7 +5609,7 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
         profiles: profiles.clone(),
         config_file: config_file.clone(),
         protocol: args.protocol,
-        make_handler: make_handler.clone(),
+        make_handler: handler_factory.clone(),
         async_output: async_output.clone(),
         server_label: server_label.clone(),
         piped_prompts,
@@ -5590,6 +5625,11 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
             deny: args.deny_tools.clone(),
         },
     });
+    let subscriptions = SubscriptionClient::default();
+    let make_handler = {
+        let subscriptions = subscriptions.clone();
+        Arc::new(move || handler_factory(subscriptions.clone()))
+    };
     // Sampling has no model behind it, so the operator answers. Under --exec
     // there is nobody to ask, so requests are refused unless --sampling says
     // otherwise.
@@ -5698,7 +5738,7 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
             std::process::exit(ExitStatus::Success as i32);
         }
         (None, None) if !args.command.is_empty() => {
-            if !program_is_runnable(&args.command[0]) {
+            if find_program(&args.command[0]).is_none() {
                 exit_with_error(
                     ExitStatus::Usage,
                     &explain_unrunnable_program(&args.command),
@@ -5976,7 +6016,7 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
                             client_builder(protocol, policy.as_ref())
                                 .map_err(|error| tower_mcp::Error::Transport(error.to_string()))?
                                 .connect(
-                                    TracingTransport::new(http_transport(url, config, oauth)),
+                                    http_transport(url, config, oauth),
                                     make_handler().with_host(host),
                                 )
                                 .await
@@ -6118,18 +6158,20 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
                     print_tool_policy(policy);
                 }
             }
-            let session = Arc::new(Session::new(client, connector));
+            let surface = Arc::new(RwLock::new(Surface::default()));
+            let session =
+                Arc::new(Session::new(client, connector, surface.clone(), subscriptions).await);
             if let Some(host) = host {
                 host.activate(&info, &session.client());
             }
-            let surface = tokio::select! {
+            let initial_surface = tokio::select! {
                 () = host_input::lost() => {
                     let _ = session.close().await;
                     return Err(host_input::lost_error());
                 }
                 surface = async { fetch_surface_initial(&session.client()).await } => surface,
             };
-            let surface = Arc::new(RwLock::new(surface));
+            *surface.write().unwrap() = initial_surface;
             if !quiet_startup {
                 let s = surface.read().unwrap();
                 print_counts(&s);
@@ -6511,10 +6553,10 @@ fn backgroundable_tool(surface: &Arc<RwLock<Surface>>, line: &str) -> Option<Str
 /// Installing a handler at all is what keeps SIGINT from killing the process
 /// and skipping session shutdown.
 ///
-/// Dropping the command future is the cancellation: the request is no longer
-/// awaited and the REPL takes the next line. The server is not told to stop
-/// (see the note in the module docs), so a tool with side effects may still
-/// be running on the other end.
+/// Dropping the command future is the cancellation: the REPL takes the next
+/// line, and the client cancels the request it no longer awaits. Servers honor
+/// that on a best-effort basis, so a tool with side effects may still be
+/// running on the other end.
 #[allow(clippy::too_many_arguments)]
 async fn run_cancellable(
     session: &Arc<Session>,
@@ -6915,7 +6957,15 @@ async fn handle_line(
     if cmd == "connect" && namespace != CommandNamespace::Tool {
         match connect_runtime.connect(rest).await {
             Ok(connected) => {
-                let previous = session.replace(connected.client, connected.connector).await;
+                let previous = session
+                    .replace(
+                        connected.client,
+                        connected.connector,
+                        surface,
+                        connected.surface,
+                        connected.subscriptions,
+                    )
+                    .await;
                 if let Some(host) = connected.host {
                     host.activate(&connected.info, &session.client());
                 }
@@ -6931,7 +6981,6 @@ async fn handle_line(
                 // details.
                 let previous_policy = tool_policy::current();
                 tool_policy::install(connected.policy.clone());
-                *surface.write().unwrap() = connected.surface;
                 aliases
                     .write()
                     .unwrap()
@@ -6941,7 +6990,9 @@ async fn handle_line(
                 }
                 let cleared_vars = vars::clear();
                 let cleared_jobs = jobs.clear();
-                let cleared_subscriptions = subscribe::clear();
+                let cleared_subscriptions = previous
+                    .as_ref()
+                    .map_or(0, |client| client.subscriptions().len());
                 let cleared_binds = binds.write().unwrap().clear();
                 if let Some(previous) = previous
                     && let Ok(previous) = Arc::try_unwrap(previous)
@@ -7484,7 +7535,7 @@ async fn handle_line(
                 return false;
             }
             let started = std::time::Instant::now();
-            match with_reconnect(session, surface, |c| async move {
+            match with_reconnect_read(session, |c| async move {
                 piped_prompts.foreground(c.read_resource(uri)).await
             })
             .await
@@ -7553,7 +7604,7 @@ async fn handle_line(
             handle_subscription(client.as_ref().expect("connected above"), cmd, uri).await;
         }
         "subscriptions" => {
-            let active = subscribe::list();
+            let active = client.as_ref().expect("connected above").subscriptions();
             if json_output() {
                 print_json(&serde_json::json!(active));
                 return false;
@@ -7588,7 +7639,7 @@ async fn handle_line(
                 return false;
             }
             let started = std::time::Instant::now();
-            match with_reconnect(session, surface, |c| {
+            match with_reconnect_read(session, |c| {
                 let prompt_args = prompt_args.clone();
                 async move {
                     piped_prompts
@@ -7756,9 +7807,7 @@ async fn handle_line(
             // for one to wait on its own work.
             if cmd == "wait" && rest.is_empty() {
                 piped_prompts
-                    .foreground(Box::pin(wait_for_all(
-                        session, surface, jobs, wait_limit, started,
-                    )))
+                    .foreground(Box::pin(wait_for_all(session, jobs, wait_limit, started)))
                     .await;
                 return false;
             }
@@ -7799,9 +7848,7 @@ async fn handle_line(
                 "task" => get_task(client.as_deref().expect("connected above"), id).await,
                 "wait" => {
                     piped_prompts
-                        .foreground(Box::pin(wait_for_one(
-                            session, surface, jobs, id, wait_limit,
-                        )))
+                        .foreground(Box::pin(wait_for_one(session, jobs, id, wait_limit)))
                         .await
                 }
                 _ => {
@@ -8436,17 +8483,21 @@ async fn handle_bench(
     println!("{}", timing(outcome.total));
 }
 
-/// The `subscribe` and `unsubscribe` built-ins. The local set is only updated
-/// once the server has agreed, so `subscriptions` lists what the server is
-/// actually sending updates for, not what was asked for.
+/// The `subscribe` and `unsubscribe` built-ins use the client's subscription
+/// tracking to report whether the requested state was already in effect.
+/// The client records a subscribe after the server acknowledges it. An
+/// unsubscribe removes the URI from tracking as soon as it is requested,
+/// so a reconnect restores only subscriptions the user still wants.
 async fn handle_subscription(client: &Arc<McpClient>, cmd: &str, uri: &str) {
     // A server that does not advertise the capability will reject the call.
     // Saying so first turns a bare protocol error into an explanation.
     if cmd == "subscribe"
         && let Some(info) = connection_info(client).await
-        && !subscribe::server_supports(
-            &serde_json::to_value(&info.capabilities).unwrap_or_default(),
-        )
+        && !info
+            .capabilities
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.subscribe)
     {
         eprintln!(
             "warning: {} does not advertise resources.subscribe; the request will \
@@ -8455,6 +8506,8 @@ async fn handle_subscription(client: &Arc<McpClient>, cmd: &str, uri: &str) {
         );
     }
     let started = std::time::Instant::now();
+    let subscribed = client.subscriptions().iter().any(|tracked| tracked == uri);
+    let changed = subscribed != (cmd == "subscribe");
     let outcome = if cmd == "subscribe" {
         client.subscribe_resource(uri).await
     } else {
@@ -8462,11 +8515,6 @@ async fn handle_subscription(client: &Arc<McpClient>, cmd: &str, uri: &str) {
     };
     match outcome {
         Ok(()) => {
-            let changed = if cmd == "subscribe" {
-                subscribe::add(uri)
-            } else {
-                subscribe::remove(uri)
-            };
             if json_output() {
                 print_json(&serde_json::json!({
                     cmd: uri,
@@ -9268,7 +9316,7 @@ async fn run_tool(
         return;
     }
     if background {
-        match with_reconnect(session, surface, |c| {
+        match with_reconnect(session, |c| {
             let arguments = arguments.clone();
             async move { c.call_tool_as_task(name, arguments, None).await }
         })
@@ -9317,7 +9365,7 @@ async fn run_tool(
     }
     let started = std::time::Instant::now();
     let deadline = host_input::deadline_after(request_timeout());
-    match with_reconnect(session, surface, |c| {
+    match with_reconnect(session, |c| {
         let arguments = arguments.clone();
         async move {
             piped_prompts
@@ -10364,20 +10412,44 @@ mod tests {
         }
     }
 
-    /// A transport whose first request cannot leave the client. Keeping
-    /// `recv` pending makes the send failure, rather than an eager EOF, the
-    /// reason the client closes.
-    struct UnsentTransport;
+    /// A transport whose first request cannot leave the client. Keep
+    /// `recv_event` pending until the first send so the client sees the typed
+    /// failure before EOF. The closed transport makes the test exercise
+    /// recovery on a fresh client.
+    #[derive(Default)]
+    struct UnsentTransport {
+        failure: Option<tower_mcp::client::TransportEvent>,
+        attempted: bool,
+    }
 
     #[async_trait]
     impl ClientTransport for UnsentTransport {
-        async fn send(&mut self, _message: &str) -> tower_mcp::Result<()> {
-            Err(tower_mcp::Error::Transport(
-                "HTTP request failed: request failed".into(),
-            ))
+        async fn send(&mut self, message: &str) -> tower_mcp::Result<()> {
+            let request: serde_json::Value = serde_json::from_str(message)?;
+            if self.attempted {
+                return Err(tower_mcp::Error::Transport("test connection closed".into()));
+            }
+            self.attempted = true;
+            self.failure = Some(tower_mcp::client::TransportEvent::RequestFailed(
+                tower_mcp::client::RequestFailure::new(
+                    request["id"].clone(),
+                    tower_mcp::error::JsonRpcError::internal_error("could not send"),
+                    Delivery::NotSent,
+                ),
+            ));
+            Ok(())
         }
 
         async fn recv(&mut self) -> tower_mcp::Result<Option<String>> {
+            unreachable!("the client reads typed transport events")
+        }
+
+        async fn recv_event(
+            &mut self,
+        ) -> tower_mcp::Result<Option<tower_mcp::client::TransportEvent>> {
+            if self.attempted {
+                return Ok(self.failure.take());
+            }
             std::future::pending().await
         }
 
@@ -10620,15 +10692,14 @@ mod tests {
         for protocol in [ProtocolMode::Stable, ProtocolMode::Final] {
             let dead = client_builder(protocol, None)
                 .unwrap()
-                .connect_simple(UnsentTransport)
+                .connect_simple(TracingTransport::new(UnsentTransport::default()))
                 .await
                 .expect("construct the initially dead client");
-            let modes = Arc::new(Mutex::new(Vec::new()));
-            let seen = modes.clone();
-            let connector: Connector = Arc::new(move |mode| {
-                let seen = seen.clone();
+            let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = connects.clone();
+            let connector: Connector = Arc::new(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
-                    seen.lock().unwrap().push(mode);
                     let client = client_builder(protocol, None)
                         .unwrap()
                         .connect_simple(ChannelTransport::new(demo_router()))
@@ -10644,11 +10715,7 @@ mod tests {
                 .expect("recover the initial handshake on a fresh client");
 
             assert_eq!(info.server_info.name, "mcp-repl-demo");
-            assert_eq!(
-                *modes.lock().unwrap(),
-                vec![ConnectorMode::InitialRecovery],
-                "one fresh connection, without live-session state restoration"
-            );
+            assert_eq!(connects.load(Ordering::SeqCst), 1, "one fresh connection");
         }
     }
 
@@ -11769,18 +11836,18 @@ mod tests {
     fn a_program_is_runnable_by_path_or_by_name() {
         // Bare names are searched on PATH.
         #[cfg(unix)]
-        assert!(program_is_runnable("sh"));
+        assert!(find_program("sh").is_some());
         #[cfg(windows)]
-        assert!(program_is_runnable("cmd"));
-        assert!(!program_is_runnable("mcp-repl-definitely-not-installed"));
+        assert!(find_program("cmd").is_some());
+        assert!(find_program("mcp-repl-definitely-not-installed").is_none());
         // Anything with a separator is taken as a path and not searched.
-        assert!(!program_is_runnable("./mcp-repl-definitely-not-here"));
+        assert!(find_program("./mcp-repl-definitely-not-here").is_none());
         #[cfg(unix)]
-        assert!(program_is_runnable("/bin/sh"));
+        assert!(find_program("/bin/sh").is_some());
         #[cfg(windows)]
-        assert!(program_is_runnable(
-            &std::env::var("COMSPEC").expect("Windows command processor")
-        ));
+        assert!(
+            find_program(&std::env::var("COMSPEC").expect("Windows command processor")).is_some()
+        );
     }
 
     #[test]
@@ -12454,8 +12521,16 @@ world",
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bundled_slow_task_announces_completion_without_manual_polling() {
-        let session = Arc::new(Session::new(demo_client().await, None));
         let surface = Arc::new(RwLock::new(Surface::default()));
+        let session = Arc::new(
+            Session::new(
+                demo_client().await,
+                None,
+                surface.clone(),
+                SubscriptionClient::default(),
+            )
+            .await,
+        );
         let output = AsyncOutput::new(Arc::new(AtomicBool::new(true)), true);
         let printer = output.external_printer().unwrap();
         let jobs = Arc::new(Jobs::new(output, true));
@@ -12533,7 +12608,15 @@ world",
         establish_connection(&client, ProtocolMode::Final)
             .await
             .unwrap();
-        let session = Arc::new(Session::new(client, None));
+        let session = Arc::new(
+            Session::new(
+                client,
+                None,
+                Arc::new(RwLock::new(Surface::default())),
+                SubscriptionClient::default(),
+            )
+            .await,
+        );
         let jobs = Arc::new(Jobs::new(
             AsyncOutput::new(Arc::new(AtomicBool::new(false)), false),
             true,
@@ -12619,7 +12702,7 @@ world",
 
     fn once_connector(connection: (McpClient, ConnectionInfo)) -> Connector {
         let connection = Mutex::new(Some(connection));
-        Arc::new(move |_| {
+        Arc::new(move || {
             let connection = connection.lock().unwrap().take().expect("one reconnect");
             Box::pin(async move { Ok(connection) })
         })
@@ -12648,7 +12731,7 @@ world",
         });
         transport.disconnect_on = Some("tasks/get");
         let (client, _) = final_task_client(transport).await;
-        let connector: Connector = Arc::new(|_| {
+        let connector: Connector = Arc::new(|| {
             Box::pin(async {
                 let (transport, _) = ScriptedTransport::new(|request: &Value| {
                     match request["method"].as_str().unwrap() {
@@ -12663,21 +12746,20 @@ world",
                 Ok(final_task_client(transport).await)
             })
         });
-        let session = Session::new(client, Some(connector));
-        let surface = Arc::new(RwLock::new(Surface::default()));
+        let session = Session::new(
+            client,
+            Some(connector),
+            Arc::new(RwLock::new(Surface::default())),
+            SubscriptionClient::default(),
+        )
+        .await;
         let jobs = Jobs::new(
             AsyncOutput::new(Arc::new(AtomicBool::new(false)), false),
             false,
         );
-        let task = wait_for_one(
-            &session,
-            &surface,
-            &jobs,
-            "task-1",
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
+        let task = wait_for_one(&session, &jobs, "task-1", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
         assert_eq!(session.generation(), 1);
         assert_eq!(task.status, TaskStatus::Completed);
         assert_eq!(
@@ -12701,10 +12783,15 @@ world",
             let (mut fresh, sent) = ScriptedTransport::new(|request| Some(task_handshake(request)));
             fresh.disconnect_on = Some("tasks/get");
             let connector = once_connector(scripted_task_client(fresh, replacement).await);
-            let session = Session::new(client, Some(connector));
-            let surface = RwLock::new(Surface::default());
+            let session = Session::new(
+                client,
+                Some(connector),
+                Arc::new(RwLock::new(Surface::default())),
+                SubscriptionClient::default(),
+            )
+            .await;
             let recovering = AtomicBool::new(false);
-            let error = wait_with_reconnect(&session, &surface, "task-1", &recovering)
+            let error = wait_with_reconnect(&session, "task-1", &recovering)
                 .await
                 .unwrap_err();
             assert!(
@@ -12712,7 +12799,7 @@ world",
                 "a finished reconnect no longer counts as recovering"
             );
             assert!(
-                is_session_lost(&error),
+                should_rebuild(&error),
                 "{initial:?} to {replacement:?}: {error}"
             );
             assert_eq!(
@@ -12774,21 +12861,20 @@ world",
                 },
             );
         let connector = once_connector(final_task_client(fresh).await);
-        let session = Session::new(client, Some(connector));
-        let surface = RwLock::new(Surface::default());
+        let session = Session::new(
+            client,
+            Some(connector),
+            Arc::new(RwLock::new(Surface::default())),
+            SubscriptionClient::default(),
+        )
+        .await;
         let jobs = Jobs::new(
             AsyncOutput::new(Arc::new(AtomicBool::new(false)), false),
             false,
         );
-        let result = wait_for_one(
-            &session,
-            &surface,
-            &jobs,
-            "task-1",
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
+        let result = wait_for_one(&session, &jobs, "task-1", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
         assert_eq!(result.status, TaskStatus::Completed);
         assert_eq!(session.generation(), 1);
         let sent = outgoing.lock().unwrap();
@@ -12822,7 +12908,7 @@ world",
         let fetching = Arc::new(AtomicBool::new(false));
         let connector: Connector = {
             let fetching = fetching.clone();
-            Arc::new(move |_| {
+            Arc::new(move || {
                 let fetching = fetching.clone();
                 Box::pin(async move {
                     let (transport, _) =
@@ -12844,22 +12930,21 @@ world",
                 })
             })
         };
-        let session = Session::new(client, Some(connector));
+        let session = Session::new(
+            client,
+            Some(connector),
+            Arc::new(RwLock::new(Surface::default())),
+            SubscriptionClient::default(),
+        )
+        .await;
         let original_client = session.client();
-        let surface = Arc::new(RwLock::new(Surface::default()));
         let jobs = Jobs::new(
             AsyncOutput::new(Arc::new(AtomicBool::new(false)), false),
             false,
         );
         let error = tokio::time::timeout(
             Duration::from_secs(5),
-            wait_for_one(
-                &session,
-                &surface,
-                &jobs,
-                "task-1",
-                Some(Duration::from_secs(1)),
-            ),
+            wait_for_one(&session, &jobs, "task-1", Some(Duration::from_secs(1))),
         )
         .await
         .expect("the wait deadline must interrupt the reconnect")
@@ -12914,7 +12999,15 @@ world",
                 },
             );
         let connector = once_connector(final_task_client(replacement).await);
-        let session = Arc::new(Session::new(client, Some(connector)));
+        let session = Arc::new(
+            Session::new(
+                client,
+                Some(connector),
+                Arc::new(RwLock::new(Surface::default())),
+                SubscriptionClient::default(),
+            )
+            .await,
+        );
         let old_client = session.client();
         let jobs = Arc::new(Jobs::new(
             AsyncOutput::new(Arc::new(AtomicBool::new(false)), false),
@@ -12951,10 +13044,7 @@ world",
                     .iter()
                     .any(|frame| frame["method"] == "tasks/get")
             );
-            session
-                .reconnect(0, &RwLock::new(Surface::default()))
-                .await
-                .unwrap();
+            session.reconnect(0).await.unwrap();
             watcher.await;
         })
         .await
@@ -12971,10 +13061,12 @@ world",
 
     /// A session whose connector builds a fresh demo client, counting how
     /// many times it is asked to.
-    async fn demo_session() -> (Arc<Session>, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn demo_session(
+        surface: Arc<RwLock<Surface>>,
+    ) -> (Arc<Session>, Arc<std::sync::atomic::AtomicUsize>) {
         let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = connects.clone();
-        let connector: Connector = Arc::new(move |_mode| {
+        let connector: Connector = Arc::new(move || {
             let counter = counter.clone();
             Box::pin(async move {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -12986,9 +13078,43 @@ world",
             })
         });
         (
-            Arc::new(Session::new(demo_client().await, Some(connector))),
+            Arc::new(
+                Session::new(
+                    demo_client().await,
+                    Some(connector),
+                    surface,
+                    SubscriptionClient::default(),
+                )
+                .await,
+            ),
             connects,
         )
+    }
+
+    #[test]
+    fn resend_after_rebuild_only_when_the_first_attempt_cannot_have_run() {
+        use tower_mcp::error::JsonRpcError;
+        let with = |delivery| {
+            tower_mcp::Error::JsonRpc(
+                JsonRpcError::internal_error("transport failure").with_delivery(delivery, None),
+            )
+        };
+        for repeat in [Repeat::Safe, Repeat::Unsafe] {
+            assert!(resend_after_rebuild(&with(Delivery::NotSent), repeat));
+            assert!(resend_after_rebuild(&with(Delivery::Rejected), repeat));
+            assert!(resend_after_rebuild(
+                &tower_mcp::Error::SessionExpired,
+                repeat
+            ));
+        }
+        assert!(!resend_after_rebuild(
+            &with(Delivery::Unknown),
+            Repeat::Unsafe
+        ));
+        assert!(resend_after_rebuild(&with(Delivery::Unknown), Repeat::Safe));
+        let untyped = tower_mcp::Error::Transport("something else".into());
+        assert!(!resend_after_rebuild(&untyped, Repeat::Unsafe));
+        assert!(resend_after_rebuild(&untyped, Repeat::Safe));
     }
 
     #[tokio::test]
@@ -13012,7 +13138,15 @@ world",
             transport.error_on = error.map(|code| ("tasks/get", code));
             let connector =
                 once_connector(scripted_task_client(transport, ProtocolMode::Stable).await);
-            let session = Arc::new(Session::new(demo_client().await, Some(connector)));
+            let session = Arc::new(
+                Session::new(
+                    demo_client().await,
+                    Some(connector),
+                    Arc::new(RwLock::new(Surface::default())),
+                    SubscriptionClient::default(),
+                )
+                .await,
+            );
             let output = AsyncOutput::new(Arc::new(AtomicBool::new(true)), true);
             let printer = output.external_printer().unwrap();
             let jobs = Arc::new(Jobs::new(output, true));
@@ -13023,10 +13157,7 @@ world",
                 None,
             );
             let watcher = watch_task(session.clone(), jobs.clone(), "task-1".into(), Some(50));
-            session
-                .reconnect(0, &RwLock::new(Surface::default()))
-                .await
-                .unwrap();
+            session.reconnect(0).await.unwrap();
             watcher.await;
             if error == Some(-32602) {
                 assert!(printer.get_line().unwrap().ends_with("(gone)"));
@@ -13055,14 +13186,14 @@ world",
     /// on a rebuilt session rather than leaving a dead prompt.
     #[tokio::test(flavor = "multi_thread")]
     async fn dropped_session_is_rebuilt_and_the_command_retried() {
-        let (session, connects) = demo_session().await;
         let surface = Arc::new(RwLock::new(Surface::default()));
+        let (session, connects) = demo_session(surface.clone()).await;
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dead = Arc::as_ptr(&session.client()) as usize;
         let seen: Arc<RwLock<Vec<usize>>> = Arc::new(RwLock::new(Vec::new()));
 
         let (calls, saw) = (attempts.clone(), seen.clone());
-        let result = with_reconnect(&session, &surface, |c| {
+        let result = with_reconnect(&session, |c| {
             let (calls, saw) = (calls.clone(), saw.clone());
             async move {
                 saw.write().unwrap().push(Arc::as_ptr(&c) as usize);
@@ -13104,36 +13235,66 @@ world",
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_still_dead_server_surfaces_the_error_after_one_retry() {
-        let (session, connects) = demo_session().await;
-        let surface = Arc::new(RwLock::new(Surface::default()));
+        let (session, connects) = demo_session(Arc::new(RwLock::new(Surface::default()))).await;
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let calls = attempts.clone();
-        let err = with_reconnect(&session, &surface, |_c| {
+        let err = with_reconnect(&session, |_c| {
             let calls = calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Err::<(), _>(tower_mcp::Error::Transport(
-                    "HTTP 503 Service Unavailable from server: ".into(),
+                Err::<(), _>(tower_mcp::Error::JsonRpc(
+                    tower_mcp::error::JsonRpcError::internal_error("edge unavailable")
+                        .with_delivery(Delivery::Rejected, Some(503)),
                 ))
             }
         })
         .await
         .unwrap_err();
 
-        assert!(is_session_lost(&err));
+        assert!(should_rebuild(&err));
         assert_eq!(attempts.load(Ordering::SeqCst), 2, "bounded to one retry");
         assert_eq!(connects.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn an_unknown_delivery_is_returned_after_one_shared_rebuild() {
+        let surface = Arc::new(RwLock::new(Surface::default()));
+        let (session, connects) = demo_session(surface).await;
+        let mut generations = session.subscribe_generation();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let both_failed = tokio::sync::Barrier::new(2);
+        let op = |_| async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            both_failed.wait().await;
+            Err::<(), _>(tower_mcp::Error::JsonRpc(
+                tower_mcp::error::JsonRpcError::internal_error("edge failure")
+                    .with_delivery(Delivery::Unknown, Some(502)),
+            ))
+        };
+
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(with_reconnect(&session, op), with_reconnect(&session, op))
+        })
+        .await
+        .expect("both commands should finish without replaying");
+        for result in [first, second] {
+            let error = result.unwrap_err();
+            assert_eq!(error.http_status(), Some(502));
+            assert_eq!(error.delivery(), Some(Delivery::Unknown));
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(*generations.borrow_and_update(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn ordinary_errors_do_not_reconnect() {
-        let (session, connects) = demo_session().await;
-        let surface = Arc::new(RwLock::new(Surface::default()));
+        let (session, connects) = demo_session(Arc::new(RwLock::new(Surface::default()))).await;
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let calls = attempts.clone();
-        let err = with_reconnect(&session, &surface, |_c| {
+        let err = with_reconnect(&session, |_c| {
             let calls = calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -13152,13 +13313,18 @@ world",
     /// no connector: session-loss errors must pass straight through.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_session_without_a_connector_never_retries() {
-        let session = Arc::new(Session::new(demo_client().await, None));
-        let surface = Arc::new(RwLock::new(Surface::default()));
+        let session = Session::new(
+            demo_client().await,
+            None,
+            Arc::new(RwLock::new(Surface::default())),
+            SubscriptionClient::default(),
+        )
+        .await;
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         assert!(!session.can_reconnect());
         let calls = attempts.clone();
-        let err = with_reconnect(&session, &surface, |_c| {
+        let err = with_reconnect(&session, |_c| {
             let calls = calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -13174,49 +13340,45 @@ world",
 }
 
 #[cfg(test)]
-mod plugin_routing_tests {
+mod offline_command_tests {
     use super::*;
 
+    fn route(words: &[&str]) -> Result<Option<OfflineCommand>, clap::Error> {
+        let argv: Vec<_> = std::iter::once(&"mcp-repl")
+            .chain(words)
+            .map(std::ffi::OsString::from)
+            .collect();
+        offline_command(&argv, &Args::try_parse_from(&argv).unwrap())
+    }
+
     #[test]
-    fn plugin_routing_preserves_connection_selectors_and_raw_argv() {
+    fn connection_selectors_and_raw_argv_keep_the_reserved_words() {
         for words in [
-            vec!["--demo", "plugin", "--help"],
-            vec!["--server", "fixture", "plugin", "--help"],
-            vec!["--http", "https://example.test/mcp", "plugin", "--help"],
-            vec!["-e", "tools", "plugin", "--help"],
-            vec!["--list-servers", "plugin"],
-            vec!["--", "plugin", "--help", "literal argument", "--"],
-            vec!["fixture", "plugin", "--help"],
+            &["--demo", "plugin", "--help"][..],
+            &["--server", "fixture", "plugin", "--help"],
+            &["--http", "https://example.test/mcp", "skills", "--help"],
+            &["-e", "tools", "plugin", "--help"],
+            &["--list-servers", "plugin"],
+            &["--", "skills", "--help", "literal argument", "--"],
+            &["fixture", "plugin", "--help"],
         ] {
-            let argv: Vec<_> = std::iter::once("mcp-repl")
-                .chain(words)
-                .map(std::ffi::OsString::from)
-                .collect();
-            let args = Args::try_parse_from(&argv).unwrap();
-            assert!(plugin_matches(&argv, &args).unwrap().is_none(), "{argv:?}");
-            if argv[1] == "--" {
-                assert_eq!(args.command, ["plugin", "--help", "literal argument", "--"]);
-            }
+            assert!(route(words).unwrap().is_none(), "{words:?}");
         }
     }
 
     #[test]
-    fn plugin_routing_rejects_mcp_options_before_reading_any_secrets() {
-        let argv =
-            ["mcp-repl", "--bearer-fd", "999", "plugin", "status"].map(std::ffi::OsString::from);
-        let args = Args::try_parse_from(&argv).unwrap();
-        let error = plugin_matches(&argv, &args).unwrap_err();
-        assert!(error.to_string().contains("--bearer-fd is not applicable"));
-        let argv =
-            ["mcp-repl", "--json", "plugin", "status", "--json"].map(std::ffi::OsString::from);
-        let args = Args::try_parse_from(&argv).unwrap();
-        let matches = plugin_matches(&argv, &args).unwrap().unwrap();
-        assert!(args.json);
-        let action = matches
-            .subcommand_matches("plugin")
-            .unwrap()
-            .subcommand_matches("status")
+    fn mcp_options_are_rejected_before_reading_any_secrets() {
+        let error = route(&["--bearer-fd", "999", "plugin", "status"])
+            .err()
             .unwrap();
-        assert!(action.get_flag("plugin-json"));
+        assert!(error.to_string().contains("--bearer-fd cannot be used"));
+        assert!(matches!(
+            route(&["plugin", "status", "--json"]),
+            Ok(Some(OfflineCommand::Plugin(_)))
+        ));
+        assert!(matches!(
+            route(&["skills", "list"]),
+            Ok(Some(OfflineCommand::Skills(_)))
+        ));
     }
 }

@@ -34,9 +34,12 @@ remains a no-op compatibility alias.
 `cargo dist generate` owns `.github/workflows/release.yml`; this repository
 keeps the generated workflow's default permission read-only and grants write
 permissions only to its host job.
-Preserve the source-SHA wiring, cache access limits, and publication deadline
-checks when regenerating the workflow; `allow-dirty = ["ci"]` permits these
-reviewed patches.
+Preserve the source-SHA wiring, cache access limits, publication deadline
+checks, and installer retries when regenerating the workflow;
+`allow-dirty = ["ci"]` permits these reviewed patches. The retries wrap each
+tool installer (dist, cargo-auditable, cargo-cyclonedx) in up to five attempts,
+because those downloads from GitHub release assets intermittently fail with
+HTTP 618 (#416).
 
 Native and container workflows use GitHub's `cache-mode: read`. This restricts
 the job's cache token so code from a release tag cannot write caches in the

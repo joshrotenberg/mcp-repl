@@ -203,7 +203,7 @@ class LargeResultTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             for provider in ("claude", "codex"):
-                skill = tmp / "src" / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
+                skill = tmp / "src" / provider / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md"
                 skill.parent.mkdir(parents=True)
                 skill.write_text("base\n")
 
@@ -215,9 +215,9 @@ class LargeResultTest(unittest.TestCase):
             r = R()
             run.apply_skill_extra(r, "## Extra\n")
             for provider in ("claude", "codex"):
-                text = (r.bundle / provider / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text()
+                text = (r.bundle / provider / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text()
                 self.assertEqual(text, "base\n\n## Extra\n")
-            self.assertEqual((tmp / "src" / "claude" / "plugins" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text(), "base\n")
+            self.assertEqual((tmp / "src" / "claude" / "mcp-repl" / "skills" / "mcp-repl" / "SKILL.md").read_text(), "base\n")
 
     def test_jpx_invocation_detection(self):
         self.assertTrue(run.JPX_INVOCATION.search("mcp-repl --json -e x -- ./s | jpx --cache --schema"))
