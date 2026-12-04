@@ -155,11 +155,13 @@ impl Host {
             fs::write(path, content)?;
         }
         let root = self.root.to_str().ok_or("the data path is not UTF-8")?;
-        // Codex cannot list a marketplace whose folder is gone, but its error names it.
-        let marketplaces = self
-            .marketplaces()
-            .unwrap_or_else(|error| error.to_string());
-        if marketplaces.contains(MARKETPLACE) && !lists(&marketplaces, &self.root) {
+        let registered = self.marketplace();
+        let moved = match &registered {
+            Ok(path) => path.as_ref().is_some_and(|path| *path != self.root),
+            // Codex cannot list a marketplace whose folder is gone, but its error names it.
+            Err(error) => error.to_string().contains(MARKETPLACE),
+        };
+        if moved {
             // Codex refuses to move a marketplace. The plugin may not be installed.
             let _ = self.change(&[self.remove_verb(), PLUGIN], dry_run);
             self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
@@ -172,7 +174,7 @@ impl Host {
             }
             Provider::Codex => self.change(&["add", PLUGIN], dry_run)?,
         }
-        self.remove_old_files(&marketplaces, dry_run)?;
+        self.remove_old_files(registered, dry_run)?;
         if !dry_run {
             println!(
                 "{}: installed {version}. Restart open sessions to load it.",
@@ -185,10 +187,8 @@ impl Host {
     fn uninstall(&self, dry_run: bool) -> Result<()> {
         // Codex cannot list anything once a package folder is gone, but can still remove it.
         let installed = self.installed().map_or(true, |plugin| plugin.is_some());
-        let marketplaces = self.marketplaces();
-        let registered = marketplaces
-            .as_ref()
-            .map_or(true, |list| list.contains(MARKETPLACE));
+        let marketplace = self.marketplace();
+        let registered = marketplace.as_ref().map_or(true, Option::is_some);
         if installed {
             self.change(&[self.remove_verb(), PLUGIN], dry_run)?;
         }
@@ -196,7 +196,7 @@ impl Host {
             self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
         }
         remove(&self.root, dry_run)?;
-        self.remove_old_files(&marketplaces.unwrap_or_default(), dry_run)?;
+        self.remove_old_files(marketplace, dry_run)?;
         if !dry_run {
             let state = if installed || registered {
                 "removed"
@@ -216,8 +216,8 @@ impl Host {
     }
 
     /// Deletes the files of mcp-repl 0.5 if this host profile used them.
-    fn remove_old_files(&self, marketplaces: &str, dry_run: bool) -> Result<()> {
-        if lists(marketplaces, &self.old_root) {
+    fn remove_old_files(&self, registered: Result<Option<PathBuf>>, dry_run: bool) -> Result<()> {
+        if registered.is_ok_and(|path| path.as_ref() == Some(&self.old_root)) {
             remove(&self.old_root, dry_run)?;
             remove(&self.old_root.with_extension("json"), dry_run)?;
             remove(&self.old_root.with_extension("lock"), dry_run)?;
@@ -225,10 +225,20 @@ impl Host {
         Ok(())
     }
 
-    /// The host's list of marketplaces, as JSON.
-    fn marketplaces(&self) -> Result<String> {
+    /// The folder that the host has registered for the marketplace.
+    fn marketplace(&self) -> Result<Option<PathBuf>> {
         let list = self.plugin(&["marketplace", "list", "--json"])?;
-        Ok(String::from_utf8(list)?)
+        let list: Value = serde_json::from_slice(&list)?;
+        let (rows, path) = match self.provider {
+            Provider::Claude => (&list, "path"),
+            Provider::Codex => (&list["marketplaces"], "root"),
+        };
+        Ok(rows
+            .as_array()
+            .ok_or_else(|| format!("{} returned an unknown marketplace list", self.name))?
+            .iter()
+            .find(|row| row["name"] == MARKETPLACE)
+            .map(|row| PathBuf::from(row[path].as_str().unwrap_or_default())))
     }
 
     fn status(&self) -> Value {
@@ -287,10 +297,6 @@ impl Host {
         )
         .into())
     }
-}
-
-fn lists(marketplaces: &str, root: &Path) -> bool {
-    marketplaces.contains(&json!(root.to_string_lossy()).to_string())
 }
 
 fn remove(path: &Path, dry_run: bool) -> Result<()> {

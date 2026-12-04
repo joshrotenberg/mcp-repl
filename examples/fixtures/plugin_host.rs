@@ -32,12 +32,20 @@ pub fn run(claude: bool) -> Result<(), tower_mcp::BoxError> {
         }
         ["plugin", "marketplace", "remove", "mcp-repl-bundled"] => fs::remove_file(registered)?,
         ["plugin", "marketplace", "list", "--json"] => {
-            let path = fs::read_to_string(registered).ok();
-            let rows: Vec<_> = path
-                .iter()
-                .map(|path| json!({"name": "mcp-repl-bundled", "path": path}))
-                .collect();
-            println!("{}", json!(rows));
+            let key = if claude { "path" } else { "root" };
+            let mut rows = Vec::new();
+            if let Ok(path) = fs::read_to_string(registered) {
+                rows.push(json!({"name": "mcp-repl-bundled", key: path}));
+            }
+            let list = json!(rows);
+            println!(
+                "{}",
+                if claude {
+                    list
+                } else {
+                    json!({"marketplaces": list})
+                }
+            );
         }
         ["plugin", "install" | "update" | "add", PLUGIN] => {
             assert!(registered.exists());
