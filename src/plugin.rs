@@ -113,18 +113,17 @@ struct Host {
     program: PathBuf,
     /// The local marketplace that holds this host's package.
     root: PathBuf,
-    /// Where mcp-repl 0.5 and earlier kept the package.
-    old_state: Option<PathBuf>,
+    /// The marketplace that mcp-repl 0.5 and earlier used.
+    old_root: PathBuf,
 }
 
 impl Host {
     fn select(only: Option<Provider>) -> Result<Vec<Self>> {
         let directories = Directories::current();
-        let data = directories
+        let (data, state) = directories
             .data_home()
-            .ok_or("cannot locate the mcp-repl data directory")?
-            .join("mcp-repl")
-            .join("plugin");
+            .zip(directories.state_home())
+            .ok_or("cannot locate the mcp-repl data directory")?;
         let hosts: Vec<_> = [(Provider::Claude, "claude"), (Provider::Codex, "codex")]
             .into_iter()
             .filter(|(provider, _)| only.is_none_or(|only| only == *provider))
@@ -133,10 +132,8 @@ impl Host {
                     provider,
                     name,
                     program: crate::find_program(name)?,
-                    root: data.join(name),
-                    old_state: directories
-                        .state_home()
-                        .map(|state| state.join("mcp-repl").join("plugins")),
+                    root: data.join("mcp-repl").join("plugin").join(name),
+                    old_root: state.join("mcp-repl").join("plugins").join(name),
                 })
             })
             .collect();
@@ -158,10 +155,18 @@ impl Host {
             fs::write(path, content)?;
         }
         let root = self.root.to_str().ok_or("the data path is not UTF-8")?;
-        if self.change(&["marketplace", "add", root], dry_run).is_err() {
-            // The marketplace is registered from another folder, as mcp-repl 0.5 did.
+        // Codex cannot list a marketplace whose folder is gone, but its error names it.
+        let marketplaces = self
+            .marketplaces()
+            .unwrap_or_else(|error| error.to_string());
+        if let Err(error) = self.change(&["marketplace", "add", root], dry_run) {
+            // Codex refuses a marketplace that is registered from another folder.
+            if !marketplaces.contains(MARKETPLACE) || lists(&marketplaces, &self.root) {
+                return Err(error);
+            }
+            // The plugin may not be installed.
             let _ = self.change(&[self.remove_verb(), PLUGIN], dry_run);
-            let _ = self.change(&["marketplace", "remove", MARKETPLACE], dry_run);
+            self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
             self.change(&["marketplace", "add", root], dry_run)?;
         }
         match self.provider {
@@ -171,7 +176,7 @@ impl Host {
             }
             Provider::Codex => self.change(&["add", PLUGIN], dry_run)?,
         }
-        self.remove_old_state(dry_run)?;
+        self.remove_old_files(&marketplaces, dry_run)?;
         if !dry_run {
             println!(
                 "{}: installed {version}. Restart open sessions to load it.",
@@ -184,17 +189,18 @@ impl Host {
     fn uninstall(&self, dry_run: bool) -> Result<()> {
         // Codex cannot list anything once a package folder is gone, but can still remove it.
         let installed = self.installed().map_or(true, |plugin| plugin.is_some());
-        let registered = self.plugin(&["marketplace", "list"]).map_or(true, |list| {
-            String::from_utf8_lossy(&list).contains(MARKETPLACE)
-        });
+        let marketplaces = self.marketplaces();
+        let registered = marketplaces
+            .as_ref()
+            .map_or(true, |list| list.contains(MARKETPLACE));
         if installed {
             self.change(&[self.remove_verb(), PLUGIN], dry_run)?;
         }
         if registered {
             self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
         }
-        self.remove(&self.root, dry_run)?;
-        self.remove_old_state(dry_run)?;
+        remove(&self.root, dry_run)?;
+        self.remove_old_files(&marketplaces.unwrap_or_default(), dry_run)?;
         if !dry_run {
             let state = if installed || registered {
                 "removed"
@@ -213,32 +219,20 @@ impl Host {
         }
     }
 
-    fn remove_old_state(&self, dry_run: bool) -> Result<()> {
-        let Some(old) = &self.old_state else {
-            return Ok(());
-        };
-        for suffix in ["", ".json", ".lock"] {
-            self.remove(&old.join(format!("{}{suffix}", self.name)), dry_run)?;
-        }
-        if !dry_run {
-            // Fails while the other host's old package is still there.
-            let _ = fs::remove_dir(old);
+    /// Deletes the files of mcp-repl 0.5 if this host profile used them.
+    fn remove_old_files(&self, marketplaces: &str, dry_run: bool) -> Result<()> {
+        if lists(marketplaces, &self.old_root) {
+            remove(&self.old_root, dry_run)?;
+            remove(&self.old_root.with_extension("json"), dry_run)?;
+            remove(&self.old_root.with_extension("lock"), dry_run)?;
         }
         Ok(())
     }
 
-    fn remove(&self, path: &Path, dry_run: bool) -> Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
-        if dry_run {
-            println!("remove {}", path.display());
-        } else if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
-            fs::remove_file(path)?;
-        }
-        Ok(())
+    /// The host's list of marketplaces, as JSON.
+    fn marketplaces(&self) -> Result<String> {
+        let list = self.plugin(&["marketplace", "list", "--json"])?;
+        Ok(String::from_utf8(list)?)
     }
 
     fn status(&self) -> Value {
@@ -297,6 +291,24 @@ impl Host {
         )
         .into())
     }
+}
+
+fn lists(marketplaces: &str, root: &Path) -> bool {
+    marketplaces.contains(&json!(root.to_string_lossy()).to_string())
+}
+
+fn remove(path: &Path, dry_run: bool) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if dry_run {
+        println!("remove {}", path.display());
+    } else if path.is_dir() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 /// The package files, relative to the host's marketplace, and their version.

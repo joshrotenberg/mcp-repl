@@ -31,10 +31,13 @@ pub fn run(claude: bool) -> Result<(), tower_mcp::BoxError> {
             fs::write(registered, path)?;
         }
         ["plugin", "marketplace", "remove", "mcp-repl-bundled"] => fs::remove_file(registered)?,
-        ["plugin", "marketplace", "list"] => {
-            if registered.exists() {
-                println!("mcp-repl-bundled");
-            }
+        ["plugin", "marketplace", "list", "--json"] => {
+            let path = fs::read_to_string(registered).ok();
+            let rows: Vec<_> = path
+                .iter()
+                .map(|path| json!({"name": "mcp-repl-bundled", "path": path}))
+                .collect();
+            println!("{}", json!(rows));
         }
         ["plugin", "install" | "update" | "add", PLUGIN] => {
             assert!(registered.exists());

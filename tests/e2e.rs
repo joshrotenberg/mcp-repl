@@ -3797,7 +3797,9 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
             "{args:?}: {output:?}"
         );
     }
-    assert_eq!(host_log("claude") + &host_log("codex"), "");
+    let list = "plugin marketplace list --json\n";
+    assert_eq!(host_log("claude"), list);
+    assert_eq!(host_log("codex"), list);
 
     // The reserved words still reach a server program or tool of that name.
     let mut raw = isolated(&["--", "plugin", "--help", "literal argument", "--"]);
@@ -3825,7 +3827,11 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
     let old = root.join("mcp-repl").join("plugins");
     std::fs::create_dir_all(old.join("codex")).unwrap();
     std::fs::write(old.join("codex.json"), "{}").unwrap();
-    std::fs::write(bin.join("codex.registered"), "old folder").unwrap();
+    std::fs::write(
+        bin.join("codex.registered"),
+        old.join("codex").to_str().unwrap(),
+    )
+    .unwrap();
     std::fs::write(bin.join("codex.installed"), "").unwrap();
     std::fs::write(bin.join("claude.broken"), "").unwrap();
     let output = run(isolated(&["plugin", "install"]), "upgrade", CASE_TIMEOUT).await;
@@ -3838,12 +3844,13 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
     assert_eq!(
         host_log("codex"),
         format!(
-            "{add}\nplugin remove mcp-repl@mcp-repl-bundled\n\
+            "{list}{add}\nplugin remove mcp-repl@mcp-repl-bundled\n\
              plugin marketplace remove mcp-repl-bundled\n{add}\n\
              plugin add mcp-repl@mcp-repl-bundled\n"
         )
     );
-    assert!(!old.exists());
+    assert!(!old.join("codex").exists());
+    assert!(!old.join("codex.json").exists());
     let skill = package.join("codex/mcp-repl/skills/mcp-repl");
     assert!(skill.join("SKILL.md").is_file());
     assert!(skill.join("scripts/session_driver.py").is_file());
@@ -3858,7 +3865,7 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
     assert_eq!(
         host_log("claude"),
         format!(
-            "plugin marketplace add {}\nplugin install mcp-repl@mcp-repl-bundled\n\
+            "{list}plugin marketplace add {}\nplugin install mcp-repl@mcp-repl-bundled\n\
              plugin update mcp-repl@mcp-repl-bundled\n",
             package.join("claude").display()
         )

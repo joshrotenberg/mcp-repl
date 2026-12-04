@@ -31,7 +31,7 @@ Settings are in `$XDG_CONFIG_HOME/mcp-repl/config.toml`, or
    settings.
 5. **Check it.** `mcp-repl --list-servers` reports unknown keys and other errors.
 
-Removing `allow_tools` or an entry of `deny_tools` lets more tools be called.
-Adding to `allow_tools` does too. Say which ones when you suggest it.
+`allow_tools` and `deny_tools` both apply, and `deny_tools` wins. When you suggest
+a change to either, name the tools it would newly allow.
 
 All settings, with examples:
