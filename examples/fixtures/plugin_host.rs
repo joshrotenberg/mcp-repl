@@ -1,7 +1,8 @@
 //! Stands in for the `claude` and `codex` plugin commands. It keeps its state
-//! and a log of its commands next to the executable.
+//! and a log of its commands in the working directory.
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
 
 use serde_json::json;
 
@@ -9,16 +10,19 @@ const PLUGIN: &str = "mcp-repl@mcp-repl-bundled";
 
 pub fn run(claude: bool) -> Result<(), tower_mcp::BoxError> {
     assert!(std::env::var_os("MCP_BEARER").is_none());
-    let executable = std::env::current_exe()?;
-    let registered = executable.with_extension("registered");
-    let installed = executable.with_extension("installed");
+    let file = |extension: &str| {
+        let name = if claude { "claude" } else { "codex" };
+        PathBuf::from(format!("{name}.{extension}"))
+    };
+    let registered = file("registered");
+    let installed = file("installed");
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(executable.with_extension("log"))?;
+        .open(file("log"))?;
     writeln!(log, "{}", args.join(" "))?;
-    if executable.with_extension("broken").exists() {
+    if file("broken").exists() {
         return Err("synthetic \u{1b}[2Jfailure".into());
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();

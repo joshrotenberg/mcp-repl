@@ -3749,6 +3749,7 @@ async fn exercise_plugin_and_skills(fixture: &Path, temp: &TempDir) {
         let mut command = repl_command();
         command
             .args(args)
+            .current_dir(&bin)
             .env("PATH", &bin)
             .env("HOME", &root)
             .env("USERPROFILE", &root)
