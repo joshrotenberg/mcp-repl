@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Bug Fixes
+
+- **wire:** Cancel HTTP requests by closing their response stream (#421)
+
+### Features
+
+- Simplify the plugin installer and add a skills command (#423)
+
+
+
 ## [0.5.4] - 2026-12-01
 
 ### Refactor
