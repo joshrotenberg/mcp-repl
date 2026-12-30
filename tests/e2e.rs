@@ -711,25 +711,29 @@ fn traced_http_repl_command(url: &str, repl_args: &[&str]) -> Command {
 async fn exercise_unwritable_stdout() {
     // `Command::output` would replace stdout with a pipe, so each case
     // spawns and waits instead.
-    let mut full = repl_command();
-    full.args(["--demo", "--json", "--exec", "surface"]);
-    full.stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create("/dev/full").expect("open /dev/full"))
-        .stderr(std::process::Stdio::piped());
-    let output = tokio::time::timeout(
-        CASE_TIMEOUT,
-        full.spawn().expect("spawn").wait_with_output(),
-    )
-    .await
-    .expect("full stdout case timed out")
-    .expect("run full stdout case");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "{stderr}");
-    assert!(
-        stderr.contains("error: could not write output:"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    // `/dev/full` is a Linux device; macOS has no equivalent.
+    #[cfg(target_os = "linux")]
+    {
+        let mut full = repl_command();
+        full.args(["--demo", "--json", "--exec", "surface"]);
+        full.stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create("/dev/full").expect("open /dev/full"))
+            .stderr(std::process::Stdio::piped());
+        let output = tokio::time::timeout(
+            CASE_TIMEOUT,
+            full.spawn().expect("spawn").wait_with_output(),
+        )
+        .await
+        .expect("full stdout case timed out")
+        .expect("run full stdout case");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(
+            stderr.contains("error: could not write output:"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
 
     let mut closed = repl_command();
     closed.args(["--demo", "--json", "--exec", "surface"]);
