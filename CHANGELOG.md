@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Bug Fixes
+
+- **wire:** Cancel HTTP requests by closing their response stream (#421)
+- **deps:** Move the credential store to zbus 6 and clear every advisory (#447)
+
+### Features
+
+- Simplify the plugin installer and add a skills command (#423)
+
+
+
 ## [0.5.4] - 2026-12-01
 
 ### Refactor
