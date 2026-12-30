@@ -551,9 +551,12 @@ name exists. Process statuses are stable:
 | 1 | no-match: the command ran and the thing asked about is not there (`find` matched nothing, `describe`/`bench` named something absent) |
 | 2 | local invocation or command usage error, including an unrecognized command word and a tool call refused by the tool policy |
 | 3 | server rejection or tool error result |
-| 4 | transport or protocol connection failure (including a `--timeout`); also a `wait --timeout` that ran out on a healthy connection, which has `kind: "timeout"` and `pending: true` under `--json` |
+| 4 | transport or protocol connection failure (including a `--timeout`); also a `wait --timeout` that ran out on a healthy connection, which has `kind: "timeout"` and `pending: true` under `--json`; also output that could not be written (a full disk) |
 | 5 | authentication or authorization failure reported by the server or the transport |
 | 6 | the run was interrupted with Ctrl-C |
+
+A reader that closes the pipe early, as in `mcp-repl ... | head -1`, is not a
+failure: the run stops quietly with the status it had earned so far.
 
 ## Progressive discovery: find, describe, call
 
