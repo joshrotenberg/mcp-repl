@@ -89,10 +89,11 @@ cargo dist plan
 ```
 
 The temporary exceptions for the three unmaintained dependencies in [#309](https://github.com/joshrotenberg/mcp-repl/issues/309)
-expire on December 14, 2026 at midnight Pacific (08:00 UTC). Publication jobs
-load the guard from trusted `main` and check the exact source being released,
-including its lockfile. Older tags without the guard or an ignore list cannot
-bypass the cutoff while still containing the affected packages.
+expired on December 14, 2026 at midnight Pacific (08:00 UTC) and have been
+removed: the Linux Secret Service store now uses zbus 6, which no longer pulls
+those packages. The guard stays. Publication jobs load it from trusted `main`
+and check the exact source being released, including its lockfile, so an older
+tag that still contains the affected packages cannot be published.
 
 Fresh clock checks precede crate publication, native hosting, attestation,
 GitHub Release creation, Homebrew push, and each container registry copy.
