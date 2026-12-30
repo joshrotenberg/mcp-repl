@@ -121,14 +121,13 @@ enabled security updates and an empty alert list do not prove that version
 updates succeeded or that cargo-deny has no unmaintained-dependency advisory.
 
 The three temporary unmaintained-dependency exceptions tracked in [#309](https://github.com/joshrotenberg/mcp-repl/issues/309)
-expire at **2026-12-14 00:00 America/Los_Angeles (08:00 UTC)**. The Python 3.11+
-guard enforces the exact scope and fixed deadline before CI's dependency check
-and each publication path. Both the exceptions and affected lockfile packages
-must be gone to remove the deadline block; extending it requires a new
-maintainer decision. Existing green checks
-do not change retroactively: every execution at or after the cutoff fails
-while any exception remains, including the next daily run at December 15
-06:17 UTC. Run the boundary tests with
+expired at **2026-12-14 00:00 America/Los_Angeles (08:00 UTC)** and are gone:
+`deny.toml` has an empty ignore list and the lockfile no longer contains the
+affected packages. The Python 3.11+ guard still runs before CI's dependency
+check and each publication path. It fails on any advisory exception it does
+not know, and on any source that still ships the affected packages, so a new
+exception needs a maintainer decision and a matching change to the guard. Run
+the boundary tests with
 `python3 -m unittest discover -s scripts -p 'test_*expiry.py'`.
 
 ## Commit Messages
