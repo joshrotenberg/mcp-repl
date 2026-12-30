@@ -81,7 +81,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reedline = "0.53"
 nu-ansi-term = "0.50"
-keyring = "4.1"
+keyring-core = "1.1"
 webbrowser = { version = "1.2", features = ["hardened"] }
 tempfile = "3"
 unicode-width = "0.2"
@@ -92,6 +92,18 @@ crossterm = { version = "0.29", default-features = false }
 # 2.5.9 fixes RUSTSEC-2026-0592 in Url::origin; keep source consumers on
 # the patched line as well as the application's locked dependency graph.
 url = "2.5.9"
+
+# One maintained credential store per platform, used through keyring-core.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+# Desktop Secret Service over an encrypted D-Bus session, in pure Rust
+# (zbus 6), so source installs and musl archives need no system libdbus.
+zbus-secret-service-keyring-store = { version = "2.1", features = ["crypto-rust"] }
 
 [target.'cfg(unix)'.dependencies]
 # `--bearer-fd` has to validate that an inherited descriptor is open before
