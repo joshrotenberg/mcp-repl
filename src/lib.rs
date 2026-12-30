@@ -60,6 +60,7 @@ mod builtin;
 mod command;
 mod command_set;
 pub mod config;
+mod connect_hint;
 mod connection_auth;
 mod directories;
 mod dynamic_cli;
@@ -84,6 +85,7 @@ mod secure_file;
 mod server_stderr;
 mod session;
 mod skills;
+mod stdout_guard;
 mod style;
 mod subscribe;
 mod surface_subscription;
@@ -2668,6 +2670,18 @@ async fn fetch_surface_once(client: &McpClient) -> (Surface, bool) {
             // capability is a definite empty, not a failure.
             None => Vec::new(),
             Some(Ok(v)) => v,
+            // The server declared the capability but does not implement this
+            // list. Common in the field (resources without templates, a
+            // blanket `prompts: {}`), and it is an answer, not a failure: the
+            // list is empty. Tools are the exception, since a server that
+            // declares tools and cannot list them is broken.
+            Some(Err(e)) if what != "tools" && is_method_not_found(&e) => {
+                tracing::debug!(
+                    listing = what,
+                    "declared but not implemented; treated as empty"
+                );
+                Vec::new()
+            }
             Some(Err(e)) => {
                 if is_not_initialized(&e) {
                     at.not_initialized = true;
@@ -2760,6 +2774,11 @@ async fn fetch_surface_once(client: &McpClient) -> (Surface, bool) {
         std::mem::take(&mut at.unavailable),
     );
     (surface, at.not_initialized)
+}
+
+/// Whether the server answered a request with JSON-RPC "Method not found".
+fn is_method_not_found(error: &tower_mcp::Error) -> bool {
+    matches!(error, tower_mcp::Error::JsonRpc(rpc) if rpc.code == -32601)
 }
 
 /// Run `work` only when the server declared the capability it needs.
@@ -4027,6 +4046,18 @@ impl ConnectFailure {
         }
     }
 
+    /// A failed `--http` connection, with what this machine can tell about
+    /// why. The transport reports only "connection failed" (it must not echo
+    /// URLs), which leaves a typo, a server that is down and a bad
+    /// certificate looking the same.
+    async fn http(error: tower_mcp::Error, url: &str) -> Self {
+        let mut failure = Self::mcp(error);
+        if let Some(hint) = connect_hint::for_failure(&failure.message, url).await {
+            failure.message.push_str(&format!("\n  hint: {hint}"));
+        }
+        failure
+    }
+
     fn mcp(error: tower_mcp::Error) -> Self {
         Self {
             status: ExitStatus::from_mcp_error(&error),
@@ -4269,13 +4300,16 @@ impl ConnectRuntime {
                             }
                         }
                     };
-                    let (client, info, resolved, host) = resolve_protocol(
+                    let (client, info, resolved, host) = match resolve_protocol(
                         requested_protocol,
                         pre_negotiated_connector.as_ref(),
                         connect_transport,
                     )
                     .await
-                    .map_err(ConnectFailure::mcp)?;
+                    {
+                        Ok(connected) => connected,
+                        Err(error) => return Err(ConnectFailure::http(error, &url).await),
+                    };
                     // `auto` cannot build the reconnect recipe until the
                     // probe settles on a lifecycle; a fixed protocol already
                     // built it above, identically to before this function
@@ -5314,6 +5348,7 @@ pub fn run_cli() {
     // Parsed first: the subscriber has to know what --color decided, and
     // building it beforehand meant `--color never` still emitted escape
     // sequences into a stderr a script was told would be plain.
+    stdout_guard::install();
     let argv: Vec<_> = std::env::args_os().collect();
     let args = Args::try_parse_from(&argv).unwrap_or_else(|error| {
         if error.kind() == clap::error::ErrorKind::DisplayHelp {
@@ -6023,12 +6058,23 @@ async fn run(mut args: Args, bearer_from_fd: Option<String>) -> tower_mcp::Resul
                         }
                     }
                 };
-                let resolved = resolve_protocol(
+                let resolved = match resolve_protocol(
                     requested_protocol,
                     pre_negotiated_connector.as_ref(),
                     connect_transport,
                 )
-                .await?;
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    // A bridged host renders its own failures from the typed
+                    // error; everyone else gets the same report this failure
+                    // always had, plus what this machine can tell about why.
+                    Err(error) if !host_input::enabled() => {
+                        let failure = ConnectFailure::http(error, &url).await;
+                        exit_with_error(failure.status, &failure.message);
+                    }
+                    Err(error) => return Err(error),
+                };
                 // `auto` cannot build the reconnect recipe until the probe
                 // settles on a lifecycle; a fixed protocol already built it
                 // above, identically to before this function existed.

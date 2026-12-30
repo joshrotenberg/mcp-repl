@@ -705,6 +705,88 @@ fn traced_http_repl_command(url: &str, repl_args: &[&str]) -> Command {
     command
 }
 
+/// A reader that stops early, or a stream that cannot take bytes, ends the
+/// run with a documented status and no panic report.
+#[cfg(unix)]
+async fn exercise_unwritable_stdout() {
+    // `Command::output` would replace stdout with a pipe, so each case
+    // spawns and waits instead.
+    // `/dev/full` is a Linux device; macOS has no equivalent.
+    #[cfg(target_os = "linux")]
+    {
+        let mut full = repl_command();
+        full.args(["--demo", "--json", "--exec", "surface"]);
+        full.stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create("/dev/full").expect("open /dev/full"))
+            .stderr(std::process::Stdio::piped());
+        let output = tokio::time::timeout(
+            CASE_TIMEOUT,
+            full.spawn().expect("spawn").wait_with_output(),
+        )
+        .await
+        .expect("full stdout case timed out")
+        .expect("run full stdout case");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(
+            stderr.contains("error: could not write output:"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    let mut closed = repl_command();
+    closed.args(["--demo", "--json", "--exec", "surface"]);
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    closed
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(
+        CASE_TIMEOUT,
+        closed.spawn().expect("spawn").wait_with_output(),
+    )
+    .await
+    .expect("closed stdout case timed out")
+    .expect("run closed stdout case");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// A server that only speaks the older HTTP+SSE transport refuses the POST;
+/// the error says which transport this client speaks.
+async fn exercise_legacy_sse_hint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind legacy SSE server");
+    let url = format!("http://{}/sse", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0_u8; 8 * 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    let output = run_http(&url, "legacy SSE endpoint", &["--exec", "tools"]).await;
+    server.abort();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("hint: this URL looks like an HTTP+SSE endpoint"),
+        "{stderr}"
+    );
+}
+
 async fn auth_failure_server() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -844,6 +926,13 @@ async fn exercise_json_contract(fixture: &Path, temp: &TempDir) {
     let values = json_lines(&transport_error, "transport error");
     assert_eq!(values.len(), 1);
     assert_eq!(values[0]["kind"], "transport");
+    // "connection failed" alone does not tell a typo from a stopped server.
+    let message = values[0]["error"].as_str().expect("error text");
+    assert!(
+        message.contains("hint: nothing is listening at 127.0.0.1:")
+            && message.contains("connection refused"),
+        "{message}"
+    );
 
     let (auth_url, auth_server) = auth_failure_server().await;
     let auth_error = run_http(&auth_url, "JSON auth error", &["--json", "--exec", "tools"]).await;
@@ -2697,13 +2786,26 @@ async fn exercise_connection_failure_output() {
         !stderr.contains('\u{1b}'),
         "--color never must reach the log subscriber too:\n{stderr:?}"
     );
+    // The failure once, and under it the one line saying why.
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("error:"))
+            .count(),
+        1,
+        "one failure is reported once:\n{stderr}"
+    );
     assert_eq!(
         stderr
             .lines()
             .filter(|line| !line.trim().is_empty())
             .count(),
-        1,
-        "one failure is reported once:\n{stderr}"
+        2,
+        "the error and its hint, nothing else:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("  hint: nothing is listening at"),
+        "{stderr}"
     );
     assert_eq!(
         stderr.matches("Transport error:").count(),
@@ -5873,6 +5975,9 @@ async fn published_cli_covers_transports_and_protocol_lifecycles() {
         exercise_tool_policy_http(&fixture, &temp).await;
         exercise_bind(&fixture, &temp).await;
         exercise_string_tool_arguments().await;
+        #[cfg(unix)]
+        exercise_unwritable_stdout().await;
+        exercise_legacy_sse_hint().await;
     })
     .await
     .expect("mcp-repl E2E suite exceeded its job-level timeout");
