@@ -17,18 +17,11 @@ version = 2
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-# Approved maintenance exception while #309 waits on the upstream zbus 6 move
-# (secret-service 6.0.0 and zbus-secret-service-keyring-store#39). Extended once,
-# from 2026-11-16 to 2026-12-14.
-# The proposed libdbus backend has a cryptographic RNG regression; keep the
-# established encrypted Secret Service backend. Only these unmaintained crates
-# are excepted, never vulnerabilities or yanked crates. Expiry is enforced in CI
-# by scripts/check_advisory_expiry.py.
-ignore = [
-    { id = "RUSTSEC-2026-0370", reason = "unmaintained zvariant; #309 https://github.com/joshrotenberg/mcp-repl/issues/309; expires 2026-12-14 00:00 PST (08:00 UTC)" },
-    { id = "RUSTSEC-2026-0371", reason = "unmaintained zbus_names; #309 https://github.com/joshrotenberg/mcp-repl/issues/309; expires 2026-12-14 00:00 PST (08:00 UTC)" },
-    { id = "RUSTSEC-2026-0372", reason = "unmaintained zvariant_derive; #309 https://github.com/joshrotenberg/mcp-repl/issues/309; expires 2026-12-14 00:00 PST (08:00 UTC)" },
-]
+# No exceptions. The Linux/*nix Secret Service store moved to zbus 6 (#309),
+# which removed the last approved maintenance ignores. Anything added here must
+# also be approved in scripts/check_advisory_expiry.py, which fails CI on any
+# ignore it does not know.
+ignore = []
 
 [licenses]
 version = 2
@@ -81,6 +74,12 @@ skip = [
     # reedline retains fd-lock as an Android fallback, whose Windows target
     # dependency still reaches windows-sys 0.59 in the all-target graph.
     { crate = "windows-sys@0.59.0", reason = "blocked on fd-lock and reedline adopting windows-sys 0.61" },
+    # zbus 6.10+ (the releases that fix RUSTSEC-2026-0724 and -0740) moved its
+    # Windows bindings to the 0.101 line ahead of the rest of the graph.
+    { crate = "windows-sys@0.61.2", reason = "blocked on tokio, rustix, and the platform crates adopting windows-sys 0.101" },
+    { crate = "windows-link@0.2.1", reason = "blocked on the windows-sys 0.61 dependency line" },
+    # secret-service 6.0.0 still names zruntime 0.2 while zbus 6.11 uses 0.3.
+    { crate = "zruntime@0.2.5", reason = "blocked on secret-service adopting zruntime 0.3" },
 ]
 
 [sources]
